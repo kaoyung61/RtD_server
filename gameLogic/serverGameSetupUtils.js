@@ -15,14 +15,27 @@ export function setupTargetsForRoom(room, playerID) {
     }
 
     const map = mapForRoom(room);
-    const owned = room.territoriesState.filter(territory => n(territory.owner) === n(playerID));
-    const eligible = new Set(owned.map(territory => n(territory.id)));
-    for (const territory of owned) {
-        const mapTerritory = map?.territories?.find(item => n(item.id) === n(territory.id));
-        for (const neighborID of mapTerritory?.neighbors ?? mapTerritory?.near ?? []) eligible.add(n(neighborID));
-    }
-    return [...eligible].filter(territoryID => {
-        const territory = room.territoriesState.find(item => n(item.id) === territoryID);
-        return territory && (n(territory.owner) === 0 || n(territory.owner) === n(playerID));
-    }).sort((a, b) => a - b);
+    const mapTerritories = map?.territories ?? map?.territory ?? [];
+    const ownedIDs = new Set(room.territoriesState
+        .filter(territory => n(territory.owner) === n(playerID))
+        .map(territory => n(territory.id)));
+    if (!ownedIDs.size || !mapTerritories.length) return [];
+
+    const neighborsOf = territoryID => {
+        const mapTerritory = mapTerritories.find(item => n(item.id) === n(territoryID));
+        return (mapTerritory?.neighbors ?? mapTerritory?.near ?? []).map(n);
+    };
+    const freeNeighbors = room.territoriesState.filter(territory => {
+        if (n(territory.owner) !== 0) return false;
+        const territoryID = n(territory.id);
+        if (neighborsOf(territoryID).some(neighborID => ownedIDs.has(neighborID))) return true;
+        return [...ownedIDs].some(ownedID => neighborsOf(ownedID).includes(territoryID));
+    }).map(territory => n(territory.id)).sort((a, b) => a - b);
+
+    // Expand onto free neighboring territory first. If the frontier is blocked,
+    // let the player finish placing the starting bandits on their own territory.
+    return freeNeighbors.length
+        ? freeNeighbors
+        : room.territoriesState.filter(territory => n(territory.owner) === n(playerID))
+            .map(territory => n(territory.id)).sort((a, b) => a - b);
 }

@@ -1,5 +1,5 @@
 import { sendToPlayer } from "../serverNetwork.js";
-import { sendALL_roomUPD   } from "./serverLoginRequest.js";
+import { sendALL_roomUPD, publicActiveTurn } from "./serverLoginRequest.js";
 import { getPlayerId} from "../serverNetwork.js";
 import {playersDB, roomsDB, mapsDB, playerSockets, socketPlayers, activeBattles, withRoomStateLock} from "../serverMemory.js";
 import {readMemoryValue, updateMemoryValue} from "../serverMemory.js";
@@ -7,8 +7,53 @@ import {writeDatabaseObject} from "../serverDatabase.js";
 import {mapForRoom} from "./serverGameSetupUtils.js";
 import { resolvePolicePhase, releaseDuePrisoners } from "./serverPolice.js";
 import { sendQuestEvidence, sendStateQuestEvidence, expireRecaptureWindows } from "./serverQuests.js";
+import { logRoom, roomActorName } from "../roomLogger.js";
 
 const phaseAdvancesInProgress = new Set();
+
+function makePhaseSnapshot(roomInfo, phase, playerID) {
+    const activeTurn = structuredClone(roomInfo.activeTurn ?? {});
+    delete activeTurn.phaseUndoSnapshot;
+    delete activeTurn.phaseStartSnapshot;
+    const snapshot = {
+        phase,
+        playerID: Number(playerID),
+        gameState: structuredClone(roomInfo.gameState),
+        activeTurn,
+        playersState: structuredClone(roomInfo.playersState),
+        territoriesState: structuredClone(roomInfo.territoriesState)
+    };
+    if (roomInfo.questState != null) snapshot.questState = structuredClone(roomInfo.questState);
+    return snapshot;
+}
+
+function changedRecords(before = [], after = [], skip = new Set()) {
+    const beforeByID = new Map(before.map(item => [Number(item.id), item]));
+    return after.flatMap(item => {
+        const old = beforeByID.get(Number(item.id));
+        if (!old) return [{ id: item.id, changes: { ...item } }];
+        const changes = {};
+        const unset = [];
+        for (const key of new Set([...Object.keys(old), ...Object.keys(item)])) {
+            if (key === "id" || skip.has(key)) continue;
+            if (!Object.hasOwn(item, key)) unset.push(key);
+            else if (JSON.stringify(old[key]) !== JSON.stringify(item[key])) changes[key] = item[key];
+        }
+        return Object.keys(changes).length || unset.length ? [{ id: item.id, changes, unset }] : [];
+    });
+}
+
+function changedGameState(before = {}, after = {}) {
+    const changes = {};
+    const unset = [];
+    const skip = new Set(["activePhase", "activePlayer", "policeLevel", "pendingWageLoss"]);
+    for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+        if (skip.has(key)) continue;
+        if (!Object.hasOwn(after, key)) unset.push(key);
+        else if (JSON.stringify(before[key]) !== JSON.stringify(after[key])) changes[key] = after[key];
+    }
+    return { changes, unset };
+}
 
 
 
@@ -43,13 +88,21 @@ export async function client_requestMove(socket, requestData){
     }
     const currentBandits = Number(source.bandits) || 0;
     const activeBandits = Number(source.activeBandits) || 0;
-    if (!Number.isInteger(bandits) || bandits < 0 || currentBandits < 1 || bandits > currentBandits - 1 || bandits > activeBandits) {
-        return sendToPlayer(playerID, { command: "battleError", code: "moveMustLeaveBandit", text: "На исходной территории должен остаться хотя бы один бандит." });
-    }
+    const abandonTerritory = requestData.abandonTerritory === true;
+    const sourceBoss = player.boss && Number(player.boss.pos) === fromID;
+    const sourceGenerals = (player.generals ?? []).filter(g => Number(g.pos) === fromID);
     const movesBoss = Boolean(requestData.boss);
     const movesGeneral = Boolean(requestData.general);
+    const bossCannotMove = sourceBoss && (!movesBoss || player.boss.active !== true);
+    const generalsCannotMove = sourceGenerals.length > 1
+        || sourceGenerals.some(g => g.active !== true) || (sourceGenerals.length === 1 && !movesGeneral);
+    if (abandonTerritory && (currentBandits !== 1 || bandits !== 1 || activeBandits < 1 || bossCannotMove || generalsCannotMove)) {
+        return sendToPlayer(playerID, { command: "battleError", code: "moveCannotAbandonTerritory", text: "Для освобождения территории нужно вывести с неё все доступные фигуры, оставив одного бандита." });
+    }
+    if (!abandonTerritory && (!Number.isInteger(bandits) || bandits < 0 || currentBandits < 1 || bandits > currentBandits - 1 || bandits > activeBandits)) {
+        return sendToPlayer(playerID, { command: "battleError", code: "moveMustLeaveBandit", text: "На исходной территории должен остаться хотя бы один бандит." });
+    }
     const selected = bandits + Number(movesBoss) + Number(movesGeneral);
-    const sourceBoss = player.boss && Number(player.boss.pos) === fromID;
     const general = (player.generals ?? []).find(g => Number(g.pos) === fromID);
     if (selected < 1 || (movesBoss && !sourceBoss) || (movesGeneral && !general)) {
         return sendToPlayer(playerID, { command: "battleError", text: "Выбранный отряд больше не находится на исходной территории." });
@@ -61,13 +114,34 @@ export async function client_requestMove(socket, requestData){
     if (movesGeneral) { general.pos = toID; general.active = false; }
     source.bandits = currentBandits - bandits;
     source.activeBandits = Math.max(0, (Number(source.activeBandits) || 0) - bandits);
+    if (abandonTerritory) source.owner = 0;
     destination.bandits = (Number(destination.bandits) || 0) + bandits;
-    const persisted = await writeDatabaseObject("rooms", "id", roomInfo.id, { playersState: players, territoriesState: territories });
+    const activeTurn = structuredClone(roomInfo.activeTurn ?? {});
+    activeTurn.moveOccurred = true;
+    if (activeTurn.phaseUndoSnapshot?.phase === "hire") delete activeTurn.phaseUndoSnapshot;
+    const persisted = await writeDatabaseObject("rooms", "id", roomInfo.id, {
+        playersState: players, territoriesState: territories, activeTurn
+    });
     if (!persisted) return sendToPlayer(playerID, { command: "battleError", text: "Не удалось сохранить перемещение. Состояние игры не изменено." });
     roomInfo.playersState = players;
     roomInfo.territoriesState = territories;
-    requestData.playerID = playerID;
-    sendALL_roomUPD("move", requestData);
+    roomInfo.activeTurn = activeTurn;
+    logRoom(roomInfo.id, "MOVE", {
+        playerID: Number(playerID), player: roomActorName(roomInfo, playerID),
+        fromTerritory: fromID, toTerritory: toID, bandits,
+        general: movesGeneral, boss: movesBoss, abandonedTerritory: abandonTerritory
+    });
+    sendALL_roomUPD("move", {
+        roomID: roomInfo.id,
+        playerID,
+        fromTerrID: fromID,
+        toTerrID: toID,
+        bandits,
+        ...(abandonTerritory ? { abandonedTerrID: fromID } : {}),
+        general: movesGeneral,
+        boss: movesBoss,
+        phaseUndo: publicActiveTurn(activeTurn).phaseUndo ?? null
+    });
 }
 
 
@@ -133,6 +207,13 @@ async function advanceRoomPhaseInternal(roomInfo, expectedCurrentPhase = null) {
     const phaseName = typeof roomInfo.gameState.activePhase === "string"
         ? roomInfo.gameState.activePhase : phaseOrder[Number(roomInfo.gameState.activePhase)];
     if (expectedCurrentPhase && phaseName !== expectedCurrentPhase) return false;
+    let phaseUndoSnapshot = roomInfo.activeTurn?.phaseUndoSnapshot ?? null;
+    if (["move", "hire"].includes(phaseName)
+        && roomInfo.activeTurn?.phaseStartSnapshot?.phase === phaseName) {
+        phaseUndoSnapshot = roomInfo.activeTurn.phaseStartSnapshot;
+    } else if (["attack", "police"].includes(phaseName)) {
+        phaseUndoSnapshot = null;
+    }
     const currentIndex = phaseOrder.indexOf(phaseName);
     const playerIndex = typeof roomInfo.gameState.activePlayer === "number"
         ? roomInfo.gameState.activePlayer - 1
@@ -160,6 +241,9 @@ async function advanceRoomPhaseInternal(roomInfo, expectedCurrentPhase = null) {
     let roundEnded = false;
     const skipEliminatedTurn = completedPlayerEliminated && phaseName === "police";
     if (phaseName === "hire" || skipEliminatedTurn) {
+        roomInfo.gameState.completedPlayerTurns = Math.max(0, Number(roomInfo.gameState.completedPlayerTurns) || 0) + 1;
+    }
+    if (phaseName === "hire" || skipEliminatedTurn) {
         const orderLength = gameSettings.playerOrder.length;
         const nextAliveOffset = Array.from({ length: orderLength }, (_, offset) => offset + 1).find(offset => {
             const candidateID = Number(gameSettings.playerOrder[(Math.max(0, playerIndex) + offset) % orderLength]);
@@ -182,13 +266,21 @@ async function advanceRoomPhaseInternal(roomInfo, expectedCurrentPhase = null) {
     roomInfo.gameState.activePhase = phaseOrder.indexOf(nextPhase);
     if (roomInfo.gameState.activePhase < 0) roomInfo.gameState.activePhase = nextPhase;
     if (roundEnded || skipEliminatedTurn) roomInfo.activeTurn = {
-        hire: [], move: [], attack: [], balance: [],
+        hire: [], move: [], attack: [], balance: [], moveOccurred: false,
         playerID: gameSettings.playerOrder[nextPlayerIndex],
         stateHire: {}, stateMove: {}, stateAttack: {}, stateBalance: {}
     };
     else roomInfo.activeTurn ??= { hire: [], move: [], attack: [], balance: [] };
+    if (phaseUndoSnapshot) roomInfo.activeTurn.phaseUndoSnapshot = phaseUndoSnapshot;
+    else delete roomInfo.activeTurn.phaseUndoSnapshot;
+    delete roomInfo.activeTurn.phaseStartSnapshot;
     roomInfo.activeTurn.playerID = gameSettings.playerOrder[nextPlayerIndex];
-    if (nextPhase === "attack") roomInfo.activeTurn.attackOccurred = false;
+    if (nextPhase === "move") roomInfo.activeTurn.moveOccurred = false;
+    if (nextPhase === "attack") {
+        roomInfo.activeTurn.attackOccurred = false;
+        roomInfo.activeTurn.policeEscalationAttackCount = 0;
+        roomInfo.activeTurn.policeAttackOccurred = false;
+    }
     if (nextPhase === "hire") roomInfo.activeTurn.hire = [];
     else if (Array.isArray(roomInfo.activeTurn[nextPhase])) roomInfo.activeTurn[nextPhase] = [];
     roomInfo.territoriesState.forEach(terr => {
@@ -211,6 +303,11 @@ async function advanceRoomPhaseInternal(roomInfo, expectedCurrentPhase = null) {
 
     })
 
+    if (["move", "hire"].includes(nextPhase)) {
+        const phasePlayerID = gameSettings.playerOrder[nextPlayerIndex];
+        roomInfo.activeTurn.phaseStartSnapshot = makePhaseSnapshot(roomInfo, nextPhase, phasePlayerID);
+    }
+
     const phaseValues = { gameState: roomInfo.gameState, activeTurn: roomInfo.activeTurn,
         playersState: roomInfo.playersState, territoriesState: roomInfo.territoriesState };
     if (roomInfo.questState) phaseValues.questState = roomInfo.questState;
@@ -230,23 +327,8 @@ async function advanceRoomPhaseInternal(roomInfo, expectedCurrentPhase = null) {
         policeLevel: roomInfo.gameState.policeLevel,
         completedPlayerID,
         completedPhase: phaseName,
-        prisonEvents,
-        roomState: {
-            roomID: roomInfo.id,
-            gameState: {
-                ...roomInfo.gameState,
-                activePhase: typeof roomInfo.gameState.activePhase === "number"
-                    ? gameSettings.phaseOrder[roomInfo.gameState.activePhase] : roomInfo.gameState.activePhase,
-                activePlayer: typeof roomInfo.gameState.activePlayer === "number"
-                    ? gameSettings.playerOrder[roomInfo.gameState.activePlayer - 1] : roomInfo.gameState.activePlayer
-            },
-            gameSettings,
-            playersState: roomInfo.playersState,
-            territoriesState: roomInfo.territoriesState,
-            activeTurn: roomInfo.activeTurn
-        }
+        prisonEvents
     }
-    console.log(dataToSend);
 
     if (dataToSend.activePhase === "balance" && !prisonReleaseChoices.length) {
         dataToSend.balance = updatePlayerBalance(dataToSend.activePlayer, dataToSend.roomID);
@@ -259,7 +341,7 @@ async function advanceRoomPhaseInternal(roomInfo, expectedCurrentPhase = null) {
             const needed = unpaid + Math.ceil(unpaid / 2);
             const required = Math.min(needed, available);
             if (required > 0) {
-                roomInfo.gameState.pendingWageLoss = { playerID: Number(dataToSend.activePlayer), remaining: required,
+                roomInfo.gameState.pendingWageLoss = { roomID: Number(roomInfo.id), playerID: Number(dataToSend.activePlayer), remaining: required,
                     moneyAfter: dataToSend.balance.playerMoney };
                 dataToSend.wageLoss = structuredClone(roomInfo.gameState.pendingWageLoss);
                 await updateMemoryValue(roomsDB, roomInfo.id, "gameState", roomInfo.gameState);
@@ -271,14 +353,20 @@ async function advanceRoomPhaseInternal(roomInfo, expectedCurrentPhase = null) {
     }
 
 
+    dataToSend.roomDelta = {
+        gameState: changedGameState(phaseRollback.gameState, roomInfo.gameState),
+        players: changedRecords(phaseRollback.playersState, roomInfo.playersState,
+            dataToSend.balance ? new Set(["balance"]) : new Set()),
+        territories: changedRecords(phaseRollback.territoriesState, roomInfo.territoriesState),
+        activeTurn: publicActiveTurn(roomInfo.activeTurn)
+    };
     sendALL_roomUPD("nextPhase", dataToSend);
     if (prisonReleaseChoices.length) {
         await updateMemoryValue(roomsDB, roomInfo.id, "playersState", roomInfo.playersState);
         await updateMemoryValue(roomsDB, roomInfo.id, "territoriesState", roomInfo.territoriesState);
         const chooserID = Number(dataToSend.activePlayer);
         const choices = prisonReleaseChoices.filter(choice => Number(choice.playerID) === chooserID);
-        sendToPlayer(chooserID, { command: "policeReleaseChoice", roomID: roomInfo.id, choices,
-            roomState: { territoriesState: roomInfo.territoriesState, playersState: roomInfo.playersState } });
+        sendToPlayer(chooserID, { command: "policeReleaseChoice", roomID: roomInfo.id, choices });
         return;
     }
     if (dataToSend.activePhase === "police") {
@@ -289,6 +377,86 @@ async function advanceRoomPhaseInternal(roomInfo, expectedCurrentPhase = null) {
     }
     //console.log(roomInfo);
 
+}
+
+export async function client_undoLastPhase(socket, requestData = {}) {
+    const playerID = Number(getPlayerId(socket));
+    const roomID = Number(requestData.roomID);
+    const roomInfo = roomsDB.get(roomID);
+    const reject = text => sendToPlayer(playerID, { command: "battleError", text });
+    if (!roomInfo || !playerID) return reject("Комната или игрок не найдены.");
+    if (Number(roomInfo.adminPlayerID) !== playerID) return reject("Отменить фазу может только администратор комнаты.");
+    if (roomInfo.gameState?.gameResult || roomInfo.gameState?.gloryWinner) return reject("В завершённой игре нельзя отменить фазу.");
+    if (activeBattles.has(roomID) || roomInfo.activeTurn?.activeBattle || roomInfo.activeTurn?.pendingDoubleAttack) {
+        return reject("Сначала завершите бой или переговоры о двойной атаке.");
+    }
+
+    const snapshot = roomInfo.activeTurn?.phaseUndoSnapshot;
+    if (!snapshot || !["move", "hire"].includes(snapshot.phase)) {
+        return reject("Сейчас нет завершённой фазы движения или найма, которую можно отменить.");
+    }
+    if (roomInfo.gameState?.pendingPrisonRelease?.length || roomInfo.gameState?.pendingWageLoss?.playerID) {
+        return reject("Сначала завершите текущий выбор освобождения или потерь.");
+    }
+
+    const phaseOrder = roomInfo.gameSettings?.phaseOrder ?? [];
+    const currentPhase = typeof roomInfo.gameState?.activePhase === "string"
+        ? roomInfo.gameState.activePhase : phaseOrder[Number(roomInfo.gameState?.activePhase)];
+    const activePlayerID = typeof roomInfo.gameState?.activePlayer === "number"
+        ? Number(roomInfo.gameSettings?.playerOrder?.[roomInfo.gameState.activePlayer - 1])
+        : Number(roomInfo.gameState?.activePlayer);
+    if (snapshot.phase === "move") {
+        if (currentPhase !== "attack" || activePlayerID !== Number(snapshot.playerID)
+            || roomInfo.activeTurn?.attackOccurred) {
+            return reject("Движение можно отменить только до первой атаки в фазе атаки.");
+        }
+    } else if (currentPhase !== "balance" && currentPhase !== "move") {
+        return reject("Наём можно отменить только до следующего действия движения.");
+    } else if (currentPhase === "move" && roomInfo.activeTurn?.moveOccurred) {
+        return reject("Наём уже нельзя отменить после начала движения.");
+    }
+
+    const snapshotPlayers = new Map((snapshot.playersState ?? []).map(player => [Number(player.id), player]));
+    const gloryChanged = (roomInfo.playersState ?? []).some(player =>
+        (Number(player.gloryPoints) || 0) !== (Number(snapshotPlayers.get(Number(player.id))?.gloryPoints) || 0));
+    if (gloryChanged) return reject("После этой фазы уже начислена слава; отмена недоступна.");
+
+    const beforeUndo = {
+        gameState: structuredClone(roomInfo.gameState),
+        playersState: structuredClone(roomInfo.playersState),
+        territoriesState: structuredClone(roomInfo.territoriesState)
+    };
+
+    const restoredActiveTurn = structuredClone(snapshot.activeTurn ?? {});
+    delete restoredActiveTurn.phaseUndoSnapshot;
+    delete restoredActiveTurn.phaseStartSnapshot;
+    const restored = {
+        gameState: structuredClone(snapshot.gameState),
+        activeTurn: restoredActiveTurn,
+        playersState: structuredClone(snapshot.playersState),
+        territoriesState: structuredClone(snapshot.territoriesState)
+    };
+    if (Object.hasOwn(snapshot, "questState")) restored.questState = structuredClone(snapshot.questState);
+    const saved = await writeDatabaseObject("rooms", "id", roomID, restored);
+    if (!saved) return reject("Не удалось отменить фазу. Состояние комнаты не изменено.");
+    Object.assign(roomInfo, restored);
+
+    const activePhase = typeof roomInfo.gameState.activePhase === "number"
+        ? phaseOrder[roomInfo.gameState.activePhase] : roomInfo.gameState.activePhase;
+    const activePlayer = typeof roomInfo.gameState.activePlayer === "number"
+        ? roomInfo.gameSettings.playerOrder[roomInfo.gameState.activePlayer - 1] : roomInfo.gameState.activePlayer;
+    await sendALL_roomUPD("phaseUndo", { roomID, undonePhase: snapshot.phase, activePhase, activePlayer,
+        policeLevel: roomInfo.gameState.policeLevel,
+        roomDelta: {
+            gameState: changedGameState(beforeUndo.gameState, roomInfo.gameState),
+            players: changedRecords(beforeUndo.playersState, roomInfo.playersState),
+            territories: changedRecords(beforeUndo.territoriesState, roomInfo.territoriesState),
+            activeTurn: publicActiveTurn(roomInfo.activeTurn)
+        } });
+    if (roomInfo.questState) {
+        const { sendPlayerQuestHand } = await import("./serverQuests.js");
+        for (const player of roomInfo.playersState ?? []) sendPlayerQuestHand(player.id, roomID);
+    }
 }
 
 export async function client_choosePrisonRelease(socket, requestData) {
@@ -309,6 +477,7 @@ export async function client_choosePrisonRelease(socket, requestData) {
         delete player.boss.inPrison;
         territory.bandits = (Number(territory.bandits) || 0) + (Number(choice.bandits) || 0);
         territory.activeBandits = (Number(territory.activeBandits) || 0) + (Number(choice.bandits) || 0);
+        if (Number(choice.bandits) > 0) choice.releasedBandits = Number(choice.bandits);
         const map = [...mapsDB.values()].find(item => item.name === String(roomInfo.map) || String(item.id) === String(roomInfo.map));
         const bossMapTerritory = map?.territories?.find(item => Number(item.id) === territoryID);
         let releasedGenerals = 0;
@@ -356,15 +525,19 @@ export async function client_choosePrisonRelease(socket, requestData) {
     await updateMemoryValue(roomsDB, roomInfo.id, "gameState", roomInfo.gameState);
     sendALL_roomUPD("prisonRelease", { roomID: roomInfo.id,
         prisonEvents: [{ action: "released", playerID, playerName: player.name,
-            bandits: choice.kind === "boss" ? Number(choice.bandits) || 0 : 0,
+            bandits: choice.kind === "boss" ? Number(choice.releasedBandits) || 0 : 0,
             generals: choice.kind === "boss" ? Number(choice.releasedGenerals) || 0 : 1,
             boss: choice.kind === "boss" }],
-        roomState: { territoriesState: roomInfo.territoriesState, playersState: roomInfo.playersState } });
+        players: [choice.kind === "boss"
+            ? { id: player.id, boss: player.boss, prisoners: player.prisoners }
+            : { id: player.id, generals: player.generals, prisoners: player.prisoners }],
+        territories: choice.kind === "boss"
+            ? [{ id: territory.id, bandits: territory.bandits, activeBandits: territory.activeBandits }]
+            : [] });
     const nextChoice = roomInfo.gameState.pendingPrisonRelease.find(item => Number(item.playerID) === playerID);
     if (nextChoice) {
         sendToPlayer(playerID, { command: "policeReleaseChoice", roomID: roomInfo.id,
-            choices: roomInfo.gameState.pendingPrisonRelease.filter(item => Number(item.playerID) === playerID),
-            roomState: { territoriesState: roomInfo.territoriesState, playersState: roomInfo.playersState } });
+            choices: roomInfo.gameState.pendingPrisonRelease.filter(item => Number(item.playerID) === playerID) });
         return;
     }
     roomInfo.gameState.pendingPrisonRelease = [];
@@ -373,10 +546,9 @@ export async function client_choosePrisonRelease(socket, requestData) {
     const receivingPlayer = roomInfo.playersState.find(item => Number(item.id) === playerID);
     receivingPlayer.balance = balance;
     await updateMemoryValue(roomsDB, roomInfo.id, "playersState", roomInfo.playersState);
-    sendALL_roomUPD("prisonRelease", { roomID: roomInfo.id, prisonEvents: [],
-        roomState: { territoriesState: roomInfo.territoriesState, playersState: roomInfo.playersState } });
     sendALL_roomUPD("nextPhase", { roomID: roomInfo.id, activePlayer: playerID, activePhase: "balance",
-        policeLevel: roomInfo.gameState.policeLevel, balance });
+        policeLevel: roomInfo.gameState.policeLevel, balance,
+        roomDelta: { gameState: { changes: {}, unset: ["pendingPrisonRelease"] }, players: [], territories: [], activeTurn: publicActiveTurn(roomInfo.activeTurn) } });
 }
 
 
@@ -415,7 +587,7 @@ export function calculatePlayerBalance(roomInfo, PlayerID) {
     for (const batch of playerInfo.prisoners ?? []) playerBandits += Number(batch.bandits) || 0;
 
     for (const group of regions.values()) {
-        if (group.total === 8 && group.owned === 8) {
+        if (group.total > 0 && group.owned === group.total) {
             playerMonopoly += 1;
         }
     }
@@ -461,14 +633,19 @@ export async function client_chooseWageLoss(socket, requestData = {}) {
     const pending = roomInfo?.gameState?.pendingWageLoss;
     const phase = typeof roomInfo?.gameState?.activePhase === "string" ? roomInfo.gameState.activePhase
         : roomInfo?.gameSettings?.phaseOrder?.[Number(roomInfo.gameState.activePhase)];
-    if (!roomInfo || !pending || Number(pending.playerID) !== playerID || phase !== "balance") return;
+    console.info("[WAGE LOSS] Получен chooseWageLoss", { playerID, requestData, pending, phase, roomFound: Boolean(roomInfo) });
+    if (!roomInfo || !pending || Number(pending.playerID) !== playerID || phase !== "balance") {
+        return sendToPlayer(playerID, { command: "battleError", text: "Снятие бандитов сейчас не ожидается. Обновите состояние комнаты." });
+    }
     const territory = roomInfo.territoriesState.find(item => Number(item.id) === Number(requestData.territoryID));
     if (!territory || Number(territory.owner) !== playerID || Number(territory.bandits) < 1) {
         return sendToPlayer(playerID, { command: "battleError", text: "Выберите свою территорию, где есть бандиты." });
     }
     const requested = Number(requestData.bandits);
+    const territoryBandits = Number(territory.bandits) || 0;
+    const removableHere = territoryBandits === 1 ? 1 : territoryBandits - 1;
     if (!Number.isInteger(requested) || requested < 1
-        || requested > Math.min(Number(territory.bandits) || 0, Number(pending.remaining) || 0)) {
+        || requested > Math.min(removableHere, Number(pending.remaining) || 0)) {
         return sendToPlayer(playerID, { command: "battleError", text: "Укажите допустимое количество бандитов для снятия." });
     }
     const removed = requested;
@@ -493,8 +670,9 @@ export async function client_chooseWageLoss(socket, requestData = {}) {
         return sendToPlayer(playerID, { command: "battleError", text: "Не удалось сохранить выбор потерь." });
     }
     sendALL_roomUPD("wageLoss", { roomID: roomInfo.id, playerID, territoryID: territory.id, removed,
-        remaining: pending.remaining, complete, territoriesState: roomInfo.territoriesState,
-        playersState: roomInfo.playersState, gameState: roomInfo.gameState });
+        remaining: pending.remaining, complete,
+        territory: { id: territory.id, owner: territory.owner, bandits: territory.bandits, activeBandits: territory.activeBandits },
+        playerBalance: complete ? roomInfo.playersState.find(item => Number(item.id) === playerID)?.balance ?? null : null });
     if (complete) await advanceRoomPhase(roomInfo, "balance");
 }
 
@@ -558,13 +736,14 @@ export async function client_requestHire(socket, requestData){
         return sendToPlayer(playerID, { command: "errHire_EmptyRequest", text: "Выберите генерала или хотя бы одного бандита для найма." });
     }
 
-    let hirePrise = 0;
-    if (hireGeneral){
-        hirePrise += gameSettings.prices.generalsPrice*2;
-    }
-    hirePrise += hireBandits*gameSettings.prices.banditsPrice*2;
+    const banditPrice = Math.abs(Number(gameSettings.prices?.banditsPrice) || 0);
+    const generalPrice = Math.abs(Number(gameSettings.prices?.generalsPrice) || 0);
+    const hireCost = (hireBandits * banditPrice + Number(hireGeneral) * generalPrice) * 2;
     playerInfo.balance ??= { playerMoney: Number(playerInfo.money) || 0, playerMoneyNextMove: 0 };
-    if (Number(playerInfo.balance.playerMoney) < hirePrise) {return sendToPlayer(playerID, { command: "errHire_NotEnoghMoney", text: "You cannot hire!" });}
+    const availableMoney = Number(playerInfo.balance.playerMoney ?? playerInfo.money) || 0;
+    if (!Number.isFinite(availableMoney) || availableMoney < hireCost) {
+        return sendToPlayer(playerID, { command: "hireError", text: "Недостаточно денег для выбранного найма." });
+    }
 
     //HIRE
     let dataToPush={};
@@ -572,8 +751,8 @@ export async function client_requestHire(socket, requestData){
     if (hireGeneral) {
         playerInfo.generals.push({ pos: territoryID, active: true });
         dataToPush.general = true;
-        playerInfo.balance.playerMoney += gameSettings.prices.generalsPrice*2;
-        playerInfo.balance.playerMoneyNextMove += gameSettings.prices.generalsPrice;
+        playerInfo.balance.playerMoney -= generalPrice * 2;
+        playerInfo.balance.playerMoneyNextMove -= generalPrice;
     }
 
     if (hireBandits > 0){
@@ -582,8 +761,8 @@ export async function client_requestHire(socket, requestData){
         territory.activeBandits = (Number(territory.activeBandits) || 0) + hireBandits;
         playerInfo.banditsHire = (Number(playerInfo.banditsHire) || 0) - hireBandits;
         dataToPush.bandits = hireBandits;
-        playerInfo.balance.playerMoney += hireBandits*gameSettings.prices.banditsPrice*2;
-        playerInfo.balance.playerMoneyNextMove += gameSettings.prices.banditsPrice;
+        playerInfo.balance.playerMoney -= hireBandits * banditPrice * 2;
+        playerInfo.balance.playerMoneyNextMove -= banditPrice;
 
     }
 
@@ -602,16 +781,10 @@ export async function client_requestHire(socket, requestData){
         return sendToPlayer(playerID, { command: "battleError", text: "Не удалось сохранить найм. Попробуйте ещё раз." });
     }
 
-    requestData.playerID=playerID;
-    requestData.balance=roomInfo.playersState.find(pl => Number(pl.id) === Number(playerID)).balance;
-    const publicGameState = { ...roomInfo.gameState,
-        activePhase: typeof roomInfo.gameState.activePhase === "number"
-            ? gameSettings.phaseOrder[roomInfo.gameState.activePhase] : roomInfo.gameState.activePhase,
-        activePlayer: typeof roomInfo.gameState.activePlayer === "number"
-            ? gameSettings.playerOrder[roomInfo.gameState.activePlayer - 1] : roomInfo.gameState.activePlayer
-    };
-    sendALL_roomUPD("hire", { ...requestData, roomID: roomInfo.id, roomState: {
-        roomID: roomInfo.id, gameState: publicGameState, gameSettings, playersState: roomInfo.playersState,
-        territoriesState: roomInfo.territoriesState, activeTurn: roomInfo.activeTurn
-    } });
+    const updatedPlayer = roomInfo.playersState.find(pl => Number(pl.id) === Number(playerID));
+    sendALL_roomUPD("hire", {
+        roomID: roomInfo.id, playerID, terrID: territoryID,
+        hireGeneral, hireBandits, balance: updatedPlayer.balance,
+        phaseUndo: publicActiveTurn(roomInfo.activeTurn).phaseUndo ?? null
+    });
 }

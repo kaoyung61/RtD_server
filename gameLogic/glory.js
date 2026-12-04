@@ -63,7 +63,8 @@ function setGameResult(roomInfo, type, winner, details = {}) {
 async function persistAndBroadcastResult(roomInfo) {
     const saved = await writeDatabaseObject("rooms", "id", roomInfo.id, { gameState: roomInfo.gameState });
     if (!saved) return false;
-    sendALL_roomUPD("gameResult", { roomID: roomInfo.id, gameState: roomInfo.gameState });
+    sendALL_roomUPD("gameResult", { roomID: roomInfo.id,
+        gameResult: roomInfo.gameState.gameResult, gloryWinner: roomInfo.gameState.gloryWinner });
     return true;
 }
 
@@ -101,6 +102,9 @@ export async function client_claimGameVictory(socket, data = {}) {
         return sendResult({ ok: false, text: "Игрок не состоит в этой комнате." });
     }
     if (room.gameState?.gameResult) return sendResult({ ok: true, gameResult: room.gameState.gameResult });
+    if (room.gameState?.pendingDoubleAttackGlory) {
+        return sendResult({ ok: false, reason: "pendingDoubleAttackGlory", text: "Сначала завершите распределение славы за двойную атаку." });
+    }
 
     const type = String(data.type ?? "");
     let winner = null;

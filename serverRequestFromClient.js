@@ -18,13 +18,13 @@ import {    client_requestNextPhase,
             client_requestMove,
             client_choosePrisonRelease,
             client_chooseWageLoss,
-            client_requestHire
-    
+            client_requestHire,
+            client_undoLastPhase
         } from "./gameLogic/serverGameLogic.js";
 
 import { client_requestAttack, client_battleRoll, client_battleDefenderDecision, client_requestBattleRetreat,
-         client_chooseBattleRetreat, client_chooseBossRetreat, client_requestDoubleAttack,
-         client_respondDoubleAttack } from "./gameLogic/serverBattle.js";
+         client_chooseBattleRetreat, client_respondBattleRetreat, client_respondBattleBackshot, client_chooseBossRetreat, client_requestDoubleAttack,
+         client_respondDoubleAttack, client_chooseDoubleAttackGlory } from "./gameLogic/serverBattle.js";
 import { client_startNewGame, client_setupPlacement } from "./gameLogic/serverGameSetup.js";
 import { client_claimQuest } from "./gameLogic/serverQuests.js";
 import { client_claimGameVictory } from "./gameLogic/glory.js";
@@ -33,8 +33,8 @@ import { client_claimGameVictory } from "./gameLogic/glory.js";
 
 export async function clientRequest(socket, request) {
     const gameActionCommands = new Set([
-        "requestNextPhase", "choosePrisonRelease", "chooseWageLoss", "requestMove", "requestAttack", "battleRoll",
-        "battleDefenderDecision", "requestBattleRetreat", "chooseBattleRetreat", "chooseBossRetreat", "requestHire", "requestDoubleAttack", "respondDoubleAttack", "claimQuest"
+        "requestNextPhase", "undoLastPhase", "choosePrisonRelease", "chooseWageLoss", "requestMove", "requestAttack", "battleRoll",
+        "battleDefenderDecision", "requestBattleRetreat", "respondBattleRetreat", "respondBattleBackshot", "chooseBattleRetreat", "chooseBossRetreat", "requestHire", "requestDoubleAttack", "respondDoubleAttack", "claimQuest"
     ]);
     const roomID = Number(request.data?.roomID);
     const room = Number.isFinite(roomID) ? roomsDB.get(roomID) : null;
@@ -96,6 +96,9 @@ export async function clientRequest(socket, request) {
         case "requestNextPhase":
             return client_requestNextPhase(socket, request.data);
 
+        case "undoLastPhase":
+            return client_undoLastPhase(socket, request.data);
+
         case "choosePrisonRelease":
             return client_choosePrisonRelease(socket, request.data);
 
@@ -123,11 +126,20 @@ export async function clientRequest(socket, request) {
         case "requestBattleRetreat":
             return client_requestBattleRetreat(socket, request.data);
 
+        case "respondBattleRetreat":
+            return client_respondBattleRetreat(socket, request.data);
+
+        case "respondBattleBackshot":
+            return client_respondBattleBackshot(socket, request.data);
+
         case "chooseBattleRetreat":
             return client_chooseBattleRetreat(socket, request.data);
 
         case "chooseBossRetreat":
             return client_chooseBossRetreat(socket, request.data);
+
+        case "chooseDoubleAttackGlory":
+            return client_chooseDoubleAttackGlory(socket, request.data);
 
 
         case "requestHire":

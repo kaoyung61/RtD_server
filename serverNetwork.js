@@ -3,10 +3,15 @@ import { clientRequest } from "./serverRequestFromClient.js";
 import {playersDB, roomsDB, mapsDB, playerSockets, socketPlayers, withRoomStateLock} from "./serverMemory.js";
 
 const roomMutationCommands = new Set([
-    "requestNextPhase", "choosePrisonRelease", "requestMove", "requestAttack", "battleRoll",
-    "battleDefenderDecision", "requestBattleRetreat", "chooseBattleRetreat", "chooseBossRetreat",
-    "requestHire", "requestDoubleAttack", "respondDoubleAttack", "startNewGame", "setupPlacement", "claimQuest"
+    "requestNextPhase", "undoLastPhase", "choosePrisonRelease", "requestMove", "requestAttack", "battleRoll",
+    "battleDefenderDecision", "requestBattleRetreat", "respondBattleRetreat", "respondBattleBackshot", "chooseBattleRetreat", "chooseBossRetreat",
+    "requestHire", "requestDoubleAttack", "respondDoubleAttack", "chooseDoubleAttackGlory", "startNewGame", "setupPlacement", "claimQuest"
 ]);
+const unauthenticatedCommands = new Set([
+    "loginOnServer", "authoriseOnServer", "newClientRegistration", "requestMapsList", "requestMapData"
+]);
+const playerSessionRoles = new Map();
+const revokedSockets = new WeakSet();
 
 export function startWebSocket(server) {
     const wss = new WebSocketServer({ server });
@@ -36,17 +41,41 @@ export function startWebSocket(server) {
     });
 }
 
-export function registerPlayer(socket, playerId) {
+export function registerPlayer(socket, playerId, sessionRole = "primary") {
     if (!playerId) { console.log("[REG ] Player has no ID"); return false; }
+    const role = sessionRole === "secondary" ? "secondary" : "primary";
 
     const oldSocket = playerSockets.get(playerId);
-    if (oldSocket && oldSocket !== socket) socketPlayers.delete(oldSocket);
+    if (oldSocket && oldSocket !== socket) {
+        const oldRole = playerSessionRoles.get(playerId) ?? "primary";
+        const oldSocketActive = oldSocket.readyState === WebSocket.OPEN || oldSocket.readyState === WebSocket.CONNECTING;
+        if (role === "secondary" && oldRole === "primary" && oldSocketActive) {
+            revokedSockets.add(socket);
+            sendToSocket(socket, { command: "sessionConflict", playerID: Number(playerId), reason: "primary-session-active" });
+            if (socket.readyState === WebSocket.OPEN) socket.close(4003, "Primary session is active");
+            return false;
+        }
+
+        if (oldSocketActive) {
+            revokedSockets.add(oldSocket);
+            sendToSocket(oldSocket, {
+                command: "sessionRevoked", playerID: Number(playerId),
+                reason: role === "primary" ? "primary-session-started" : "session-replaced"
+            });
+        }
+        socketPlayers.delete(oldSocket);
+        if (oldSocketActive && oldSocket.readyState === WebSocket.OPEN) oldSocket.close(4001, "Session replaced");
+    }
 
     const oldPlayerId = socketPlayers.get(socket);
-    if (oldPlayerId && oldPlayerId !== playerId && playerSockets.get(oldPlayerId) === socket) playerSockets.delete(oldPlayerId);
+    if (oldPlayerId && oldPlayerId !== playerId && playerSockets.get(oldPlayerId) === socket) {
+        playerSockets.delete(oldPlayerId);
+        playerSessionRoles.delete(oldPlayerId);
+    }
 
     playerSockets.set(playerId, socket);
     socketPlayers.set(socket, playerId);
+    playerSessionRoles.set(playerId, role);
 
     console.log(`[ REG ] Player '${playerId}' registered`);
     console.log("[ MEMORY ] Connected players:", [...playerSockets.keys()]);
@@ -60,8 +89,6 @@ export function getPlayerId(socket) {
 export function sendToPlayer(playerId, data) {
     //console.log("func sendToPlayer: Searching:", playerId);
     //console.log("func sendToPlayer: Registered:", [...playerSockets.keys()]);
-    console.log("[ SEND ] sendToPlayer: ", playerId," data:", data);
-
     const socket = playerSockets.get(playerId);
     if (!socket) { console.log(`[SEND] ERROR sendToPlayer: Player '${playerId}' not found`); return false; }
 
@@ -86,15 +113,32 @@ function disconnectPlayer(socket) {
     socketPlayers.delete(socket);
 
     if (!playerId) return;
-    if (playerSockets.get(playerId) === socket) playerSockets.delete(playerId);
+    if (playerSockets.get(playerId) === socket) {
+        playerSockets.delete(playerId);
+        playerSessionRoles.delete(playerId);
+    }
 
     console.log(`[DISCONNECT] Player '${playerId}' disconnected`);
 }
 
 async function receiveMessage(socket, data) {
+    const rejectInactiveSocket = () => {
+        sendToSocket(socket, { command: "sessionRejected", text: "Сессия завершена. Войдите в аккаунт снова." });
+        if (socket.readyState === WebSocket.OPEN) socket.close(4001, "Authentication required");
+    };
+    if (revokedSockets.has(socket) || (!socketPlayers.has(socket) && !unauthenticatedCommands.has(data?.command))) {
+        rejectInactiveSocket();
+        return;
+    }
     const roomID = Number(data?.data?.roomID);
     if (roomMutationCommands.has(data?.command) && Number.isFinite(roomID)) {
-        await withRoomStateLock(roomID, () => clientRequest(socket, data));
+        await withRoomStateLock(roomID, () => {
+            if (revokedSockets.has(socket) || !socketPlayers.has(socket)) {
+                rejectInactiveSocket();
+                return;
+            }
+            return clientRequest(socket, data);
+        });
         return;
     }
     await clientRequest(socket, data);

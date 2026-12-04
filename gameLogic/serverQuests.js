@@ -178,12 +178,16 @@ function stateFacts(room, playerID) {
                 count.total++; if (num(territory.owner) === playerID) count.mine++;
                 byRegion.set(region, count);
             }
-            return [...byRegion.values()].some(item => item.total === 8 && item.mine === 8);
+            return [...byRegion.values()].some(item => item.total > 0 && item.mine === item.total);
         })()
     };
 }
 
 function eventMatches(condition, event) {
+    const keys = Object.keys(condition ?? {});
+    const targetIndependentDoubleAttack = keys.length === 1 && Object.hasOwn(condition, "doubleAttack");
+    if (event.policeTarget && condition.targetOwner !== "police" && !targetIndependentDoubleAttack) return false;
+    if (event.freeTarget && !targetIndependentDoubleAttack) return false;
     for (const [key, expected] of Object.entries(condition)) {
         if (key === "success") { if (Boolean(event.success) !== Boolean(expected)) return false; continue; }
         if (expected === true) { if (!event[key]) return false; continue; }
@@ -267,7 +271,10 @@ export async function client_claimQuest(socket, request) {
         Object.assign(current, { questState: state, playersState: room.playersState, gameState: room.gameState });
         sendResult(true, { turnSerial, questId: completed.questId, award, cards: clone(hand), winner: room.gameState.gloryWinner ?? null });
         try {
-            await sendALL_roomUPD("questScore", { roomID, playersState: room.playersState, gameState: room.gameState });
+            await sendALL_roomUPD("questScore", { roomID, award,
+                gloryWinner: room.gameState.gloryWinner ?? null,
+                questId: completed.questId,
+                questText: completed.definition?.text ?? completed.definition?.name ?? completed.definition?.title ?? null });
         } catch (error) {
             console.error(`[QUEST] Score broadcast failed for room ${roomID}:`, error?.message ?? error);
         }

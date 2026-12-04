@@ -1,22 +1,38 @@
 import { randomUUID } from "node:crypto";
 import { getPlayerId, sendToPlayer } from "../serverNetwork.js";
 import { activeBattles, mapsDB, publicBattleState, roomsDB, updateMemoryValue } from "../serverMemory.js";
-import { sendALL_roomUPD } from "./serverLoginRequest.js";
+import { sendALL_roomUPD, publicActiveTurn } from "./serverLoginRequest.js";
 import { rollBattleRound } from "./battleEngine.js";
 import { advanceRoomPhase } from "./serverGameLogic.js";
 import { awardGlory } from "./glory.js";
 import { sendQuestEvidence, noteTerritoryCapture } from "./serverQuests.js";
+import { logRoom, roomActorName } from "../roomLogger.js";
 
 const numericId = value => Number(value);
 const roundsInProgress = new Set();
 const sentRoundResults = new Set();
 
+function incrementPoliceEscalationAttackCount(activeTurn) {
+    const storedCount = Number(activeTurn.policeEscalationAttackCount);
+    const previousCount = Number.isFinite(storedCount)
+        ? Math.max(0, storedCount)
+        : Number(Boolean(activeTurn.attackOccurred));
+    activeTurn.policeEscalationAttackCount = previousCount + 1;
+}
+
+function suppressPeacefulRetreatPoliceEscalation(roomInfo) {
+    const activeTurn = roomInfo.activeTurn ?? (roomInfo.activeTurn = {});
+    const storedCount = Number(activeTurn.policeEscalationAttackCount);
+    const previousCount = Number.isFinite(storedCount)
+        ? Math.max(0, storedCount)
+        : Number(Boolean(activeTurn.attackOccurred));
+    activeTurn.policeEscalationAttackCount = Math.max(0, previousCount - 1);
+}
+
 function clientRoomState(roomInfo) {
     const gameState = { ...roomInfo.gameState };
     const gameSettings = roomInfo.gameSettings;
-    const roomId = numericId(roomInfo.id);
-    const activeBattle = activeBattles.get(roomId) ?? roomInfo.activeTurn?.activeBattle ?? null;
-    if (activeBattle) activeBattles.set(roomId, activeBattle);
+    const activeBattle = activeBattles.get(numericId(roomInfo.id)) ?? roomInfo.activeTurn?.activeBattle ?? null;
     gameState.activePhase = typeof gameState.activePhase === "number"
         ? (gameSettings.phaseOrder?.[gameState.activePhase] ?? gameState.activePhase) : gameState.activePhase;
     gameState.activePlayer = typeof gameState.activePlayer === "number"
@@ -31,13 +47,8 @@ function clientRoomState(roomInfo) {
         playersState: roomInfo.playersState,
         territoriesState: roomInfo.territoriesState,
         activeTurn: publicActiveTurn(roomInfo.activeTurn),
-        activeBattle: publicBattleState(activeBattle)
+        activeBattle: activeBattle ? { status: activeBattle.status } : null
     };
-}
-
-function publicActiveTurn(activeTurn = {}) {
-    const { activeBattle, pendingDoubleAttack, ...safeTurn } = activeTurn;
-    return safeTurn;
 }
 
 async function broadcastBattle(roomInfo, battle, event) {
@@ -47,12 +58,14 @@ async function broadcastBattle(roomInfo, battle, event) {
         sentRoundResults.add(resultKey);
         if (sentRoundResults.size > 1000) sentRoundResults.delete(sentRoundResults.values().next().value);
     }
-    await sendALL_roomUPD("attack", {
+    const update = {
         roomID: roomInfo.id,
         event,
-        battle: publicBattleState(battle),
-        roomState: clientRoomState(roomInfo)
-    });
+        battle: publicBattleState(battle)
+    };
+    if (event === "battleStarted") update.phaseUndo = null;
+    if (event === "battleComplete" || event === "bossRetreatChoices") update.roomState = clientRoomState(roomInfo);
+    await sendALL_roomUPD("attack", update);
 }
 
 async function saveActiveBattle(roomInfo, battle) {
@@ -82,6 +95,46 @@ function getTerritory(roomInfo, territoryId) {
 
 function getPlayer(roomInfo, playerId) {
     return roomInfo.playersState.find(player => numericId(player.id) === numericId(playerId));
+}
+
+function logBattleStarted(roomInfo, battle) {
+    const contributors = battle.isDoubleAttack
+        ? (battle.attacker.participants ?? []).map(item => ({
+            playerID: Number(item.playerID), player: roomActorName(roomInfo, item.playerID),
+            fromTerritory: Number(item.territoryID), bandits: Number(item.bandits) || 0,
+            generals: item.generals?.length ?? 0, boss: Boolean(item.boss)
+        }))
+        : [{
+            playerID: Number(battle.attackerID), player: roomActorName(roomInfo, battle.attackerID),
+            fromTerritory: Number(battle.fromTerrID), bandits: Number(battle.initialAttacker?.bandits) || 0,
+            generals: battle.initialAttacker?.generals?.length ?? 0, boss: Boolean(battle.initialAttacker?.boss)
+        }];
+    logRoom(roomInfo.id, "ATTACK_STARTED", {
+        battleID: battle.id, doubleAttack: Boolean(battle.isDoubleAttack), attackers: contributors,
+        targetTerritory: Number(battle.toTerrID), targetOwnerID: Number(battle.targetOwnerBefore),
+        targetOwner: roomActorName(roomInfo, battle.targetOwnerBefore)
+    });
+}
+
+function logBattleResult(roomInfo, battle, completed, saved) {
+    const defenderID = battle.defender?.playerID ?? battle.defenderID ?? battle.targetOwnerBefore;
+    const winner = completed.winner === "attacker"
+        ? (battle.isDoubleAttack
+            ? (battle.attacker.participants ?? []).map(item => roomActorName(roomInfo, item.playerID)).join(" + ")
+            : roomActorName(roomInfo, battle.attackerID))
+        : completed.winner === "defender" ? roomActorName(roomInfo, defenderID) : "Draw";
+    const finalTerritory = roomInfo.territoriesState?.find(item => Number(item.id) === Number(battle.toTerrID));
+    logRoom(roomInfo.id, "BATTLE_RESULT", {
+        battleID: battle.id, attackers: battle.isDoubleAttack
+            ? (battle.attacker.participants ?? []).map(item => roomActorName(roomInfo, item.playerID))
+            : [roomActorName(roomInfo, battle.attackerID)],
+        defender: roomActorName(roomInfo, defenderID), winner,
+        outcome: completed.winner, fromTerritory: Number(battle.fromTerrID),
+        targetTerritory: Number(battle.toTerrID), targetOwnerBefore: Number(battle.targetOwnerBefore),
+        targetOwnerAfter: finalTerritory ? Number(finalTerritory.owner) : null,
+        rounds: completed.rounds?.length ?? 0, retreatingSide: completed.retreatingSide ?? null,
+        status: completed.status, saved
+    });
 }
 
 function generalIndexesAt(player, territoryId) {
@@ -176,19 +229,23 @@ function makeBattle(roomInfo, playerId, request, source, target, map) {
     const attackerPlayer = getPlayer(roomInfo, playerId);
     const defenderPlayer = numericId(target.owner) > 0 ? getPlayer(roomInfo, target.owner) : null;
     const attackerGenerals = generalIndexesAt(attackerPlayer, source.id);
+    const abandonTerritory = request.abandonTerritory === true;
     const selectedGeneralIndex = request.general
         ? (Number.isInteger(Number(request.generalIndex)) && attackerGenerals.includes(Number(request.generalIndex))
             ? Number(request.generalIndex) : attackerGenerals[0])
         : null;
     if (request.general && selectedGeneralIndex === undefined) return null;
+    const selectedGeneralIndexes = abandonTerritory ? attackerGenerals
+        : selectedGeneralIndex === undefined || selectedGeneralIndex === null ? [] : [selectedGeneralIndex];
 
     const defenderGenerals = defenderPlayer ? generalIndexesAt(defenderPlayer, target.id) : [];
-    const attackerBoss = Boolean(request.boss) && numericId(attackerPlayer.boss?.pos) === numericId(source.id);
+    const attackerBossAtSource = numericId(attackerPlayer.boss?.pos) === numericId(source.id);
+    const attackerBoss = abandonTerritory ? attackerBossAtSource : Boolean(request.boss) && attackerBossAtSource;
     const defenderBoss = Boolean(defenderPlayer) && numericId(defenderPlayer.boss?.pos) === numericId(target.id);
     const defenderBandits = getTargetBandits(target);
     const defenderHasUnits = defenderBandits > 0 || defenderBoss || defenderGenerals.length > 0;
     const attackerSide = makeSide(attackerPlayer, playerId, source.id, request.bandits, attackerBoss,
-        selectedGeneralIndex === undefined || selectedGeneralIndex === null ? [] : [selectedGeneralIndex]);
+        selectedGeneralIndexes);
     const defenderSide = makeSide(defenderPlayer, target.owner, target.id, defenderBandits, defenderBoss, defenderGenerals);
 
     return {
@@ -208,7 +265,9 @@ function makeBattle(roomInfo, playerId, request, source, target, map) {
         initialDefender: structuredClone(defenderSide),
         selectedBandits: Number(request.bandits) || 0,
         selectedBoss: attackerBoss,
-        selectedGeneralIndex,
+        selectedGeneralIndex: selectedGeneralIndexes[0] ?? null,
+        selectedGeneralIndexes,
+        abandonTerritory,
         defenderHasUnits,
         defenderCanRetreat: defenderPlayer
             ? ownedNeighbors(roomInfo, map, defenderPlayer.id, target.id).length > 0 : false,
@@ -271,6 +330,13 @@ function allPlayersReady(battle) {
 
 async function rollNextRound(roomInfo, battle) {
     const rolled = rollBattleRound(battle);
+    if (rolled.pendingRetreatRequest && !rolled.winner) {
+        rolled.status = "await_retreat_confirmation";
+        rolled.retreatingSide = rolled.pendingRetreatRequest.side;
+        await saveActiveBattle(roomInfo, rolled);
+        await broadcastBattle(roomInfo, rolled, "retreatConfirmation");
+        return;
+    }
     if (rolled.winner) {
         rolled.status = "resolving";
         await finishBattle(roomInfo, rolled, { winner: rolled.winner });
@@ -337,28 +403,41 @@ export async function client_requestAttack(socket, request) {
 
     const generalsAtSource = generalIndexesAt(player, source.id);
     const bossAtSource = numericId(player.boss?.pos) === numericId(source.id);
+    const abandonTerritory = request.abandonTerritory === true;
     const selectedGeneralIndex = request.general
         ? (Number.isInteger(Number(request.generalIndex)) && generalsAtSource.includes(Number(request.generalIndex))
             ? Number(request.generalIndex) : generalsAtSource[0])
         : null;
-    const selectedBoss = Boolean(request.boss) && bossAtSource;
-    const selectedGeneralCount = selectedGeneralIndex === undefined || selectedGeneralIndex === null ? 0 : 1;
+    const selectedBoss = abandonTerritory ? bossAtSource : Boolean(request.boss) && bossAtSource;
+    const selectedGeneralIndexes = abandonTerritory ? generalsAtSource
+        : selectedGeneralIndex === undefined || selectedGeneralIndex === null ? [] : [selectedGeneralIndex];
+    const selectedGeneralCount = selectedGeneralIndexes.length;
     const selectedUnits = bandits + Number(selectedBoss) + selectedGeneralCount;
     const sourceUnits = (Number(source.bandits) || 0) + Number(bossAtSource) + generalsAtSource.length;
-    if ((Number(source.bandits) || 0) < 1 || bandits > (Number(source.bandits) || 0) - 1 || selectedUnits < 1 || selectedUnits >= sourceUnits) {
-        return sendError(playerId, "battleMustLeaveBandit", "Для атаки оставьте хотя бы одного бандита на исходной территории.");
+    const invalidForce = abandonTerritory
+        ? !Number.isInteger(bandits) || bandits !== (Number(source.bandits) || 0) || selectedUnits < 1 || selectedUnits !== sourceUnits
+        : (Number(source.bandits) || 0) < 1 || bandits > (Number(source.bandits) || 0) - 1 || selectedUnits < 1 || selectedUnits >= sourceUnits;
+    if (invalidForce) {
+        return sendError(playerId, "battleMustLeaveBandit", abandonTerritory
+            ? "Для атаки всем отрядом выберите все фигуры на исходной территории."
+            : "Для атаки оставьте хотя бы одного бандита на исходной территории.");
     }
     if (numericId(target.owner) === 0 && bandits < 3) {
         return sendError(playerId, "battleEmptyNeedsThreeBandits", "Для захвата пустой территории отправьте не менее трёх бандитов.");
     }
-    if (Boolean(request.boss) && !bossAtSource) return sendError(playerId, "battleBossMissing", "Босса нет на исходной территории.");
-    if (Boolean(request.general) && selectedGeneralIndex === undefined) return sendError(playerId, "battleGeneralMissing", "Генерала нет на исходной территории.");
+    if (!abandonTerritory && Boolean(request.boss) && !bossAtSource) return sendError(playerId, "battleBossMissing", "Босса нет на исходной территории.");
+    if (!abandonTerritory && Boolean(request.general) && selectedGeneralIndex === undefined) return sendError(playerId, "battleGeneralMissing", "Генерала нет на исходной территории.");
 
     const battle = makeBattle(roomInfo, playerId, { ...request, bandits }, source, target, map);
     if (!battle) return sendError(playerId, "battleGeneralMissing", "Не удалось выбрать генерала для атаки.");
 
     roomInfo.activeTurn ??= {};
+    incrementPoliceEscalationAttackCount(roomInfo.activeTurn);
     roomInfo.activeTurn.attackOccurred = true;
+    if (roomInfo.activeTurn.phaseUndoSnapshot?.phase === "move") delete roomInfo.activeTurn.phaseUndoSnapshot;
+    if (numericId(target.owner) === -1 || numericId(target.owner) === -2) {
+        roomInfo.activeTurn.policeAttackOccurred = true;
+    }
     await updateMemoryValue(roomsDB, roomInfo.id, "activeTurn", roomInfo.activeTurn);
 
     if (!battle.defenderHasUnits) {
@@ -367,10 +446,12 @@ export async function client_requestAttack(socket, request) {
         battle.attacker = battle.initialAttacker;
         battle.defender = battle.initialDefender;
         await saveActiveBattle(roomInfo, battle);
+        logBattleStarted(roomInfo, battle);
         return finishBattle(roomInfo, battle, { winner: "attacker", captureEmpty: true });
     }
 
     await saveActiveBattle(roomInfo, battle);
+    logBattleStarted(roomInfo, battle);
     await broadcastBattle(roomInfo, battle, "battleStarted");
 }
 
@@ -419,15 +500,22 @@ async function startDoubleAttack(roomInfo, pending) {
     const battle = makeDoubleAttackBattle(roomInfo, pending.organizerID, pending.organizerRequest, source,
         pending.helperID, helperSource, pending.offer, target, map);
     if (!battle) return sendDouble(pending.organizerID, { event: "error", text: "Не удалось сформировать общую атакующую армию." });
+    incrementPoliceEscalationAttackCount(roomInfo.activeTurn);
     roomInfo.activeTurn.attackOccurred = true;
+    if (roomInfo.activeTurn.phaseUndoSnapshot?.phase === "move") delete roomInfo.activeTurn.phaseUndoSnapshot;
+    if (numericId(target.owner) === -1 || numericId(target.owner) === -2) {
+        roomInfo.activeTurn.policeAttackOccurred = true;
+    }
     roomInfo.activeTurn.pendingDoubleAttack = null;
     await updateMemoryValue(roomsDB, roomInfo.id, "activeTurn", roomInfo.activeTurn);
     if (!battle.defenderHasUnits) {
         battle.status = "fighting"; battle.winner = "attacker";
         await saveActiveBattle(roomInfo, battle);
+        logBattleStarted(roomInfo, battle);
         return finishBattle(roomInfo, battle, { winner: "attacker", captureEmpty: true });
     }
     await saveActiveBattle(roomInfo, battle);
+    logBattleStarted(roomInfo, battle);
     await broadcastBattle(roomInfo, battle, "battleStarted");
 }
 
@@ -452,7 +540,8 @@ export async function client_requestDoubleAttack(socket, request) {
     }
     await updateMemoryValue(roomsDB, roomInfo.id, "activeTurn", roomInfo.activeTurn);
     sendDouble(helperID, { event: "offer", roomID: roomInfo.id, negotiationID: pending.id, organizerID: playerID,
-        fromTerrID: numericId(organizerSource.id), helperTerrID: pending.helperTerrID, targetID: pending.targetID, offer: pending.offer, counter: false });
+        fromTerrID: numericId(organizerSource.id), helperTerrID: pending.helperTerrID, targetID: pending.targetID,
+        organizerRequest: pending.organizerRequest, offer: pending.offer, offerFromID: pending.offerFromID, counter: false });
     sendDouble(playerID, { event: "waiting", negotiationID: pending.id });
 }
 
@@ -476,13 +565,20 @@ export async function client_respondDoubleAttack(socket, request) {
         return;
     }
     if (request.action === "counter") {
-        const map = mapForRoom(roomInfo), target = getTerritory(roomInfo, pending.targetID), source = getTerritory(roomInfo, pending.helperTerrID);
+        const map = mapForRoom(roomInfo), target = getTerritory(roomInfo, pending.targetID);
         if (playerID !== Number(pending.organizerID) && playerID !== Number(pending.invitedHelperID)) return sendError(playerID, "doubleAttackWrongParty", "Вы не участвуете в этих переговорах.");
-        if (!validContribution(roomInfo, pending.invitedHelperID, source?.id, request.offer, target, map)) return sendError(playerID, "doubleAttackInvalidForce", "Такой состав не может участвовать в атаке.");
-        pending.offer = request.offer; pending.offerFromID = playerID; pending.recipientID = Number(pending.organizerID);
+        const isOrganizer = playerID === Number(pending.organizerID);
+        const territoryID = isOrganizer ? pending.organizerRequest.fromTerrID : pending.helperTerrID;
+        const source = getTerritory(roomInfo, territoryID);
+        if (!validContribution(roomInfo, playerID, source?.id, request.offer, target, map)) return sendError(playerID, "doubleAttackInvalidForce", "Такой состав не может участвовать в атаке.");
+        if (isOrganizer) pending.organizerRequest = request.offer;
+        else pending.offer = request.offer;
+        pending.offerFromID = playerID;
+        pending.recipientID = isOrganizer ? Number(pending.invitedHelperID) : Number(pending.organizerID);
         sendDouble(pending.recipientID, { event: "offer", roomID: roomInfo.id, negotiationID: pending.id, organizerID: pending.organizerID,
             fromTerrID: numericId(getTerritory(roomInfo, pending.organizerRequest.fromTerrID)?.id), helperTerrID: pending.helperTerrID,
-            targetID: pending.targetID, offer: pending.offer, counter: true });
+            targetID: pending.targetID, organizerRequest: pending.organizerRequest,
+            offer: pending.offer, offerFromID: pending.offerFromID, counter: true });
         return updateMemoryValue(roomsDB, roomInfo.id, "activeTurn", roomInfo.activeTurn);
     }
     if (request.action === "accept") {
@@ -527,38 +623,182 @@ export async function client_requestBattleRetreat(socket, request) {
     const playerId = Number(getPlayerId(socket));
     const roomInfo = roomsDB.get(numericId(request.roomID));
     const battle = roomInfo && activeBattles.get(numericId(roomInfo.id));
-    if (!battle || battle.status !== "await_rolls") return sendError(playerId, "battleNotActive", "Сейчас нельзя отступить из этого боя.");
-
-    if (battle.isDoubleAttack && battle.attacker.participants?.some(item => Number(item.playerID) === playerId && !item.retreated)) {
-        const participant = battle.attacker.participants.find(item => Number(item.playerID) === playerId);
-        participant.retreated = true;
-        syncCombinedAttacker(battle.attacker);
-        battle.rollReadyPlayers = (battle.rollReadyPlayers ?? []).filter(id => Number(id) !== playerId);
-        const remaining = battle.attacker.participants.filter(item => !item.retreated && item.bandits + item.generals.length + Number(item.boss) > 0);
-        if (!remaining.length) return finishBattle(roomInfo, battle, { winner: "defender", afterRound: battle.rounds.length });
-        if (!remaining.some(item => Number(item.playerID) === Number(battle.nextAttackerRollerID))) battle.nextAttackerRollerID = Number(remaining[0].playerID);
-        await saveActiveBattle(roomInfo, battle);
-        return broadcastBattle(roomInfo, battle, "participantRetreated");
-    }
-    const side = playerId === battle.attackerID ? "attacker" : playerId === battle.defenderID ? "defender" : null;
+    if (!battle || !["await_rolls", "rolling"].includes(battle.status)) return sendError(playerId, "battleNotActive", "Сейчас нельзя отступить из этого боя.");
+    const participant = battle.isDoubleAttack && battle.attacker.participants?.find(item => Number(item.playerID) === playerId && !item.retreated);
+    const side = participant ? "attacker" : playerId === battle.attackerID ? "attacker" : playerId === battle.defenderID ? "defender" : null;
     if (!side) return sendError(playerId, "battleWrongPlayer", "Вы не участвуете в этом бою.");
-    const afterRound = battle.rounds.length;
-
-    if (side === "attacker") {
-        battle.status = "resolving_retreat";
-        await finishBattle(roomInfo, battle, { retreatSide: side, afterRound });
-        return;
+    if (side === "defender" && !ownedNeighbors(roomInfo, mapForRoom(roomInfo), battle.defenderID, battle.toTerrID).length) {
+        return sendError(playerId, "battleNoRetreat", "Нет своей соседней территории для отступления. Придётся продолжить бой.");
     }
-
-    const map = mapForRoom(roomInfo);
-    const options = ownedNeighbors(roomInfo, map, battle.defenderID, battle.toTerrID);
-    if (!options.length) return sendError(playerId, "battleNoRetreat", "Нет своей соседней территории для отступления.");
-    battle.status = "await_retreat_destination";
-    battle.retreatingSide = side;
-    battle.retreatAfterRound = afterRound;
-    battle.retreatOptions = options;
+    if (battle.pendingRetreatRequest) {
+        if (Number(battle.pendingRetreatRequest.playerID) === playerId) return;
+        return sendError(playerId, "battleRetreatPending", "Другой игрок уже запросил отступление.");
+    }
+    battle.pendingRetreatRequest = { playerID: playerId, side, participantID: participant ? playerId : null };
+    if (battle.status === "await_rolls" && !(battle.rollReadyPlayers ?? []).length) {
+        battle.status = "await_retreat_confirmation";
+        battle.retreatingSide = side;
+    }
     await saveActiveBattle(roomInfo, battle);
-    await broadcastBattle(roomInfo, battle, "chooseRetreatDestination");
+    await broadcastBattle(roomInfo, battle, battle.status === "rolling" ? "retreatQueued" : "retreatConfirmation");
+}
+
+export async function client_respondBattleRetreat(socket, request) {
+    const playerId = Number(getPlayerId(socket));
+    const roomInfo = roomsDB.get(numericId(request.roomID));
+    const battle = roomInfo && activeBattles.get(numericId(roomInfo.id));
+    const pending = battle?.pendingRetreatRequest;
+    if (!battle || battle.status !== "await_retreat_confirmation" || !pending || Number(pending.playerID) !== playerId) {
+        return sendError(playerId, "battleRetreatUnavailable", "Сейчас вы не принимаете решение об отступлении.");
+    }
+    if (!request.accept) {
+        delete battle.pendingRetreatRequest;
+        battle.status = "await_rolls";
+        battle.retreatingSide = null;
+        battle.rollReadyPlayers = [];
+        await saveActiveBattle(roomInfo, battle);
+        return broadcastBattle(roomInfo, battle, "retreatDeclined");
+    }
+    battle.retreatAfterRound = battle.rounds.length;
+    battle.pendingRetreatRequest = null;
+    const retreatingPlayer = getPlayer(roomInfo, playerId);
+    const retreatingBoss = pending.participantID && battle.isDoubleAttack
+        ? battle.attacker.participants?.find(item => Number(item.playerID) === playerId)?.boss
+        : pending.side === "attacker" ? battle.selectedBoss : battle.initialDefender.boss;
+    if (retreatingBoss && retreatingPlayer) {
+        retreatingPlayer.gloryPoints = Math.max(0, (Number(retreatingPlayer.gloryPoints) || 0) - 1);
+        await updateMemoryValue(roomsDB, roomInfo.id, "playersState", roomInfo.playersState);
+        logRoom(roomInfo.id, "BOSS_RETREATED_GLORY_LOSS", { playerID: playerId, gloryPoints: retreatingPlayer.gloryPoints });
+    }
+    if (pending.side === "defender") {
+        battle.retreatOptions = ownedNeighbors(roomInfo, mapForRoom(roomInfo), battle.defenderID, battle.toTerrID);
+        if (!battle.retreatOptions.length) {
+            battle.status = "await_rolls";
+            battle.retreatingSide = null;
+            await saveActiveBattle(roomInfo, battle);
+            return sendError(playerId, "battleNoRetreat", "Нет своей соседней территории для отступления. Придётся продолжить бой.");
+        }
+        battle.status = "await_retreat_destination";
+        battle.retreatingSide = "defender";
+        await saveActiveBattle(roomInfo, battle);
+        return broadcastBattle(roomInfo, battle, "chooseRetreatDestination");
+    }
+    const checkpoint = Number(battle.retreatAfterRound ?? battle.rounds.length);
+    if (pending.participantID && battle.isDoubleAttack) {
+        const alreadyRetreated = (battle.attacker.participants ?? []).some(item => item.retreated);
+        if (!alreadyRetreated) {
+            const attacker = sideAtRound(battle, "attacker", checkpoint);
+            const participant = attacker.participants?.find(item => Number(item.playerID) === Number(pending.participantID));
+            if (!participant) return sendError(playerId, "battleRetreatUnavailable", "Не удалось определить отступающий отряд.");
+            participant.retreated = true;
+            syncCombinedAttacker(attacker);
+            battle.retreatedParticipants ??= [];
+            if (!battle.retreatedParticipants.map(Number).includes(Number(pending.participantID))) {
+                battle.retreatedParticipants.push(Number(pending.participantID));
+            }
+            if (checkpoint > 0 && battle.rounds[checkpoint - 1]) battle.rounds[checkpoint - 1].attackerAfter = structuredClone(attacker);
+            else battle.initialAttacker = structuredClone(attacker);
+            battle.attacker = attacker;
+            battle.backshotResult = { shooterID: null, retreatingPlayerID: Number(pending.participantID),
+                retreatingSide: "attacker", shoot: false, dice: [], hits: 0, losses: 0, skipped: true,
+                reason: "firstDoubleAttackerRetreated" };
+            return continueAfterDoubleAttackRetreat(roomInfo, battle, checkpoint);
+        }
+    }
+    const defenderID = Number(battle.defender?.playerID ?? battle.targetOwnerBefore);
+    battle.pendingBackshot = { shooterID: defenderID, retreatingSide: "attacker", retreatingPlayerID: playerId, participantID: pending.participantID };
+    battle.status = "await_backshot_decision";
+    battle.retreatingSide = "attacker";
+    if (defenderID < 0) return resolveBattleBackshot(roomInfo, battle, defenderID, true);
+    await saveActiveBattle(roomInfo, battle);
+    await broadcastBattle(roomInfo, battle, "backshotDecision");
+}
+
+async function continueAfterDoubleAttackRetreat(roomInfo, battle, checkpoint) {
+    const stillFighting = battle.attacker.participants?.filter(item => !item.retreated
+        && (Number(item.bandits) + (item.generals?.length ?? 0) + Number(item.boss)) > 0) ?? [];
+    if (stillFighting.length) {
+        if (!stillFighting.some(item => Number(item.playerID) === Number(battle.nextAttackerRollerID))) {
+            battle.nextAttackerRollerID = Number(stillFighting[0].playerID);
+        }
+        battle.pendingBackshot = null;
+        battle.status = "await_rolls";
+        battle.retreatingSide = null;
+        battle.rollReadyPlayers = [];
+        await saveActiveBattle(roomInfo, battle);
+        return broadcastBattle(roomInfo, battle, "backshotResolved");
+    }
+    battle.status = "resolving_retreat";
+    return finishBattle(roomInfo, battle, { retreatSide: "attacker", afterRound: checkpoint });
+}
+
+export async function client_respondBattleBackshot(socket, request) {
+    const playerId = Number(getPlayerId(socket));
+    const roomInfo = roomsDB.get(numericId(request.roomID));
+    const battle = roomInfo && activeBattles.get(numericId(roomInfo.id));
+    const pending = battle?.pendingBackshot;
+    const policeBackshot = battle && pending && pending.retreatingSide === "attacker"
+        && Number(battle.targetOwnerBefore) < 0;
+    if (!battle || battle.status !== "await_backshot_decision" || !pending
+        || (!policeBackshot && Number(pending.shooterID) !== playerId)) {
+        return sendError(playerId, "battleBackshotUnavailable", "Сейчас вы не принимаете решение о выстреле в спину.");
+    }
+    if (policeBackshot) {
+        const policeID = Number(battle.targetOwnerBefore);
+        return resolveBattleBackshot(roomInfo, battle, policeID, true);
+    }
+    return resolveBattleBackshot(roomInfo, battle, playerId, Boolean(request.shoot));
+}
+
+async function resolveBattleBackshot(roomInfo, battle, shooterID, shoot) {
+    const pending = battle.pendingBackshot;
+    const checkpoint = Number(battle.retreatAfterRound ?? battle.rounds.length);
+    const sideAtCheckpoint = sideName => checkpoint === 0
+        ? structuredClone(battle[sideName === "attacker" ? "initialAttacker" : "initialDefender"])
+        : structuredClone(battle.rounds[checkpoint - 1]?.[sideName === "attacker" ? "attackerAfter" : "defenderAfter"] ?? battle[sideName]);
+    const shooterSide = sideAtCheckpoint(pending.retreatingSide === "attacker" ? "defender" : "attacker");
+    let diceCount = Math.min(5, (shooterSide.bandits > 0 ? (shooterSide.bandits <= 5 ? 1 : shooterSide.bandits <= 10 ? 2 : shooterSide.bandits <= 20 ? 3 : 4) : 0)
+        + Number(shooterSide.bossCount ?? Boolean(shooterSide.boss)) + (shooterSide.generals?.length ?? 0));
+    const dice = shoot && diceCount > 0 ? Array.from({ length: diceCount }, () => Math.floor(Math.random() * 6) + 1) : [];
+    const hits = dice.filter(value => value >= 4).length;
+    const retreatSide = sideAtCheckpoint(pending.retreatingSide);
+    let remainingHits = hits;
+    if (pending.participantID && battle.isDoubleAttack) {
+        const participant = retreatSide.participants?.find(item => Number(item.playerID) === Number(pending.participantID));
+        if (participant) { const loss = Math.min(participant.bandits, remainingHits); participant.bandits -= loss; remainingHits -= loss; participant.retreated = true; }
+        syncCombinedAttacker(retreatSide);
+        battle.attacker = retreatSide;
+    } else {
+        const lost = Math.min(Number(retreatSide.bandits) || 0, remainingHits);
+        retreatSide.bandits -= lost;
+        remainingHits -= lost;
+        if (pending.retreatingSide === "attacker") battle.attacker = retreatSide;
+        else battle.defender = retreatSide;
+    }
+    if (checkpoint > 0 && battle.rounds[checkpoint - 1]) {
+        battle.rounds[checkpoint - 1][pending.retreatingSide === "attacker" ? "attackerAfter" : "defenderAfter"] = structuredClone(retreatSide);
+    } else if (pending.retreatingSide === "attacker") {
+        battle.initialAttacker = structuredClone(retreatSide);
+    } else {
+        battle.initialDefender = structuredClone(retreatSide);
+    }
+    battle.backshotResult = { shooterID, retreatingPlayerID: Number(pending.retreatingPlayerID),
+        retreatingSide: pending.retreatingSide, shoot, dice, hits, losses: hits - remainingHits };
+    battle.pendingBackshot = null;
+    if (pending.participantID && battle.isDoubleAttack) {
+        battle.retreatedParticipants ??= [];
+        if (!battle.retreatedParticipants.map(Number).includes(Number(pending.participantID))) {
+            battle.retreatedParticipants.push(Number(pending.participantID));
+        }
+        return continueAfterDoubleAttackRetreat(roomInfo, battle, checkpoint);
+    }
+    if (pending.retreatingSide === "defender") {
+        if (!shoot && checkpoint === 0 && Number(battle.targetOwnerBefore) > 0) {
+            suppressPeacefulRetreatPoliceEscalation(roomInfo);
+        }
+        return finishBattle(roomInfo, battle, { retreatSide: "defender", afterRound: checkpoint, destination: battle.retreatDestination });
+    }
+    return finishBattle(roomInfo, battle, { retreatSide: "attacker", afterRound: checkpoint });
 }
 
 export async function client_chooseBattleRetreat(socket, request) {
@@ -569,12 +809,11 @@ export async function client_chooseBattleRetreat(socket, request) {
         || playerId !== battle.defenderID || !battle.retreatOptions.includes(numericId(request.territoryID))) {
         return sendError(playerId, "battleBadRetreatDestination", "Выберите доступную свою соседнюю территорию.");
     }
-    battle.status = "resolving_retreat";
-    await finishBattle(roomInfo, battle, {
-        retreatSide: "defender",
-        afterRound: battle.retreatAfterRound,
-        destination: numericId(request.territoryID)
-    });
+    battle.retreatDestination = numericId(request.territoryID);
+    battle.pendingBackshot = { shooterID: Number(battle.attackerID), retreatingSide: "defender", retreatingPlayerID: playerId };
+    battle.status = "await_backshot_decision";
+    await saveActiveBattle(roomInfo, battle);
+    await broadcastBattle(roomInfo, battle, "backshotDecision");
 }
 
 function sideAtRound(battle, side, afterRound) {
@@ -663,12 +902,19 @@ async function finishBattle(roomInfo, battle, resolution) {
     const sourceBanditsRemaining = Math.max(0, (Number(source.bandits) || 0) - battle.selectedBandits);
     source.bandits = sourceBanditsRemaining;
     source.activeBandits = source.bandits;
-    const attackerSelectedGeneralSurvived = battle.selectedGeneralIndex !== null
-        && attacker.generals.includes(battle.selectedGeneralIndex);
+    const selectedGeneralIndexes = battle.selectedGeneralIndexes
+        ?? (battle.selectedGeneralIndex === null || battle.selectedGeneralIndex === undefined ? [] : [battle.selectedGeneralIndex]);
     const lostAttackerGenerals = battle.initialAttacker.generals.filter(index => !attacker.generals.includes(index));
     const lostDefenderGenerals = battle.initialDefender.generals.filter(index => !defender.generals.includes(index));
     removeLostGenerals(attackerPlayer, battle.initialAttacker.generals, lostAttackerGenerals);
     if (defenderPlayer) removeLostGenerals(defenderPlayer, battle.initialDefender.generals, lostDefenderGenerals);
+    const moveAttackerGenerals = destination => {
+        for (const generalIndex of selectedGeneralIndexes) {
+            if (!attacker.generals.includes(generalIndex)) continue;
+            const mapped = currentGeneralIndex(generalIndex, lostAttackerGenerals);
+            if (mapped >= 0 && attackerPlayer.generals[mapped]) attackerPlayer.generals[mapped].pos = destination;
+        }
+    };
 
     if (battle.selectedBoss) attackerPlayer.life = attacker.bossLife;
     if (defenderPlayer && battle.initialDefender.boss) defenderPlayer.life = defender.bossLife;
@@ -682,7 +928,7 @@ async function finishBattle(roomInfo, battle, resolution) {
         target.bandits = defender.bandits;
         target.activeBandits = defender.bandits;
         source.bandits += attacker.bandits;
-        if (attackerPlayer.boss && battle.selectedBoss && attacker.boss && !attacker.bossWounded) attackerPlayer.boss.pos = battle.fromTerrID;
+        if (battle.selectedBoss && attackerPlayer.boss && attacker.bossLife > 0) attackerPlayer.boss.pos = battle.fromTerrID;
     } else if (retreatingSide === "defender") {
         const destination = getTerritory({ territoriesState }, resolution.destination);
         destination.bandits = (Number(destination.bandits) || 0) + defender.bandits;
@@ -695,20 +941,14 @@ async function finishBattle(roomInfo, battle, resolution) {
         target.owner = battle.attackerID;
         target.bandits = attacker.bandits;
         target.activeBandits = attacker.bandits;
-        if (battle.selectedBoss && attacker.boss && attackerPlayer.boss) attackerPlayer.boss.pos = battle.toTerrID;
-        if (battle.selectedGeneralIndex !== null && attacker.generals.includes(battle.selectedGeneralIndex)) {
-            const newIndex = currentGeneralIndex(battle.selectedGeneralIndex, lostAttackerGenerals);
-            if (newIndex >= 0 && attackerPlayer.generals[newIndex]) attackerPlayer.generals[newIndex].pos = battle.toTerrID;
-        }
+        if (battle.selectedBoss && attackerPlayer.boss && attacker.bossLife > 0) attackerPlayer.boss.pos = battle.toTerrID;
+        moveAttackerGenerals(battle.toTerrID);
     } else if (winner === "attacker") {
         target.owner = battle.attackerID;
         target.bandits = attacker.bandits;
         target.activeBandits = attacker.bandits;
-        if (battle.selectedBoss && attacker.boss && attackerPlayer.boss) attackerPlayer.boss.pos = battle.toTerrID;
-        if (battle.selectedGeneralIndex !== null && attacker.generals.includes(battle.selectedGeneralIndex)) {
-            const newIndex = currentGeneralIndex(battle.selectedGeneralIndex, lostAttackerGenerals);
-            if (newIndex >= 0 && attackerPlayer.generals[newIndex]) attackerPlayer.generals[newIndex].pos = battle.toTerrID;
-        }
+        if (battle.selectedBoss && attackerPlayer.boss && attacker.bossLife > 0) attackerPlayer.boss.pos = battle.toTerrID;
+        moveAttackerGenerals(battle.toTerrID);
         if (defenderPlayer) {
             target.bandits = attacker.bandits;
             target.activeBandits = attacker.bandits;
@@ -718,10 +958,7 @@ async function finishBattle(roomInfo, battle, resolution) {
         target.bandits = defender.bandits;
         target.activeBandits = defender.bandits;
         source.bandits += attacker.bandits;
-        if (attackerSelectedGeneralSurvived) {
-            const newIndex = currentGeneralIndex(battle.selectedGeneralIndex, lostAttackerGenerals);
-            if (attackerPlayer.generals[newIndex]) attackerPlayer.generals[newIndex].pos = battle.fromTerrID;
-        }
+        moveAttackerGenerals(battle.fromTerrID);
         if (battle.selectedBoss && attacker.boss && attackerPlayer.boss) attackerPlayer.boss.pos = battle.fromTerrID;
     } else {
         target.owner = 0;
@@ -729,15 +966,30 @@ async function finishBattle(roomInfo, battle, resolution) {
         target.activeBandits = 0;
     }
 
-    if (retreatingSide === "attacker" && battle.selectedGeneralIndex !== null && attacker.generals.includes(battle.selectedGeneralIndex)) {
-        const newIndex = currentGeneralIndex(battle.selectedGeneralIndex, lostAttackerGenerals);
-        if (newIndex >= 0 && attackerPlayer.generals[newIndex]) attackerPlayer.generals[newIndex].pos = battle.fromTerrID;
+    if ((targetOwnerBeforeBattle === -1 || targetOwnerBeforeBattle === -2) && winner !== "attacker") {
+        const configuredPoliceBandits = Number(roomInfo.gameSettings?.policeBandits);
+        const policeBandits = Number.isFinite(configuredPoliceBandits)
+            ? Math.max(0, configuredPoliceBandits) : 15;
+        const garrison = policeBandits * (targetOwnerBeforeBattle === -2 ? 2 : 1);
+        target.owner = targetOwnerBeforeBattle;
+        target.bandits = garrison;
+        target.activeBandits = garrison;
     }
-    if (retreatingSide === "attacker" && battle.selectedBoss && attacker.boss && attackerPlayer.boss) attackerPlayer.boss.pos = battle.fromTerrID;
+
+    if (retreatingSide === "attacker") {
+        moveAttackerGenerals(battle.fromTerrID);
+        if (battle.selectedBoss && attackerPlayer.boss && attacker.bossLife > 0) attackerPlayer.boss.pos = battle.fromTerrID;
+    }
     source.activeBandits = source.bandits;
 
     promoteOrEliminate({ territoriesState }, attackerPlayer, territoriesState);
     if (defenderPlayer) promoteOrEliminate({ territoriesState }, defenderPlayer, territoriesState);
+    if (battle.abandonTerritory && source.bandits === 0
+        && !attackerPlayer.generals.some(general => Number(general.pos) === Number(battle.fromTerrID))
+        && Number(attackerPlayer.boss?.pos) !== Number(battle.fromTerrID)) {
+        source.owner = 0;
+        source.activeBandits = 0;
+    }
 
     const pendingBossRetreat = [];
     for (const [sideName, side, player] of [["attacker", attacker, attackerPlayer], ["defender", defender, defenderPlayer]]) {
@@ -803,6 +1055,7 @@ async function finishBattle(roomInfo, battle, resolution) {
 
     const saved = await persistAndBroadcast(roomInfo, completedBattle,
         pendingBossRetreat.length ? "bossRetreatChoices" : "battleComplete", territoriesState, playersState);
+    logBattleResult(roomInfo, battle, completedBattle, saved);
     if (saved && roomInfo.questState) {
         await recordBattleQuestEvidence(roomInfo, battle, completedBattle, [Number(battle.attackerID)]);
     }
@@ -884,6 +1137,15 @@ async function finishDoubleBattle(roomInfo, battle, resolution) {
     if (defenderPlayer) promoteOrEliminate({ territoriesState }, defenderPlayer, territoriesState);
     if (draw) { target.owner = 0; target.bandits = 0; target.activeBandits = 0; }
     else if (attackerWon) target.owner = Number(battle.attackerID);
+    if ((Number(battle.targetOwnerBefore) === -1 || Number(battle.targetOwnerBefore) === -2) && !attackerWon) {
+        const configuredPoliceBandits = Number(roomInfo.gameSettings?.policeBandits);
+        const policeBandits = Number.isFinite(configuredPoliceBandits)
+            ? Math.max(0, configuredPoliceBandits) : 15;
+        const garrison = policeBandits * (Number(battle.targetOwnerBefore) === -2 ? 2 : 1);
+        target.owner = Number(battle.targetOwnerBefore);
+        target.bandits = garrison;
+        target.activeBandits = garrison;
+    }
     if (defenderPlayer && defender.bossWounded && defender.bossLife > 0) {
         const options = bossRetreatOptions({ ...roomInfo, territoriesState, playersState }, mapForRoom(roomInfo), defenderPlayer.id, battle.toTerrID, 2);
         if (options.length) pendingBossRetreat.push({ playerID: defenderPlayer.id, side: "defender", origin: battle.toTerrID, options });
@@ -895,6 +1157,16 @@ async function finishDoubleBattle(roomInfo, battle, resolution) {
         const award = awardGlory(gloryRoom, battle.attackerID, 2, "policeStationCaptured"); if (award) gloryAwards.push(award);
     } else if (attackerWon && Number(battle.targetOwnerBefore) === -2) {
         const award = awardGlory(gloryRoom, battle.attackerID, 3, "policeDepartmentCaptured"); if (award) gloryAwards.push(award);
+    }
+    const policeCaptureAward = gloryAwards.find(award => Number(award.playerID) === Number(battle.attackerID)
+        && ["policeStationCaptured", "policeDepartmentCaptured"].includes(award.reason));
+    if (battle.isDoubleAttack && attackerWon && policeCaptureAward) {
+        const helperID = (battle.coAttackerIDs ?? []).map(Number).find(id => id !== Number(battle.attackerID));
+        if (helperID) {
+            battle.glorySharePending = { organizerID: Number(battle.attackerID), helperID,
+                amount: policeCaptureAward.amount, reason: policeCaptureAward.reason };
+            roomInfo.gameState.pendingDoubleAttackGlory = { battleID: battle.id, ...battle.glorySharePending };
+        }
     }
     for (const round of battle.rounds.slice(0, checkpoint)) {
         for (const loss of round.attackerLosses?.byPlayer ?? []) if (loss.boss && defenderPlayer) {
@@ -913,6 +1185,7 @@ async function finishDoubleBattle(roomInfo, battle, resolution) {
         winner: draw ? "draw" : attackerWon ? "attacker" : "defender", appliedAfterRound: checkpoint, pendingBossRetreat, gloryAwards, finalAttacker: roundState, finalDefender: defender };
     await saveActiveBattle(roomInfo, completed.status === "complete" ? null : completed);
     const saved = await persistAndBroadcast(roomInfo, completed, pendingBossRetreat.length ? "bossRetreatChoices" : "battleComplete", territoriesState, playersState);
+    logBattleResult(roomInfo, battle, completed, saved);
     if (saved && roomInfo.questState) {
         const players = initial.map(item => Number(item.playerID));
         await recordBattleQuestEvidence(roomInfo, battle, completed, players, initial);
@@ -922,10 +1195,25 @@ async function finishDoubleBattle(roomInfo, battle, resolution) {
 
 async function recordBattleQuestEvidence(roomInfo, battle, completed, playerIDs, participantStarts = null) {
     const target = roomInfo.territoriesState.find(item => Number(item.id) === Number(battle.toTerrID));
+    const originalOwnerID = Number(battle.targetOwnerBefore);
+    const policeTarget = originalOwnerID < 0;
+    const targetWasPlayer = (roomInfo.playersState ?? []).some(player => Number(player.id) === originalOwnerID);
+    const freeTarget = !policeTarget && !targetWasPlayer;
+    // Free territory battles have no quest evidence except target-independent double-attack actions.
+    if (freeTarget) {
+        if (battle.isDoubleAttack) {
+            for (const playerID of playerIDs) {
+                if (Number(playerID) === Number(battle.attackerID)) continue;
+                await sendQuestEvidence(roomInfo, { phase: "attack", playerID: Number(playerID),
+                    doubleAttack: "accept", freeTarget: true });
+            }
+        }
+        return;
+    }
     const defenderStart = Number(battle.initialDefender?.bandits) || 0;
     const enemyBanditsLost = (completed.rounds ?? []).reduce((sum, round) => sum + (Number(round.defenderLosses?.bandits) || 0), 0);
     const winning = completed.winner === "attacker";
-    const oldOwner = Number(battle.targetOwnerBefore ?? target?.owner ?? 0);
+    const oldOwner = originalOwnerID;
     const region = roomInfo.territoriesState.filter(item => Number(item.region) === Number(target?.region));
     const oldOwnerHadMonopoly = oldOwner > 0 && region.length > 0 && region.every(item =>
         (Number(item.id) === Number(battle.toTerrID) ? oldOwner : Number(item.owner)) === oldOwner);
@@ -942,9 +1230,10 @@ async function recordBattleQuestEvidence(roomInfo, battle, completed, playerIDs,
         }, 0);
         const recaptured = attackerRecaptured && Number(playerID) === Number(battle.attackerID);
         const captureCredit = winning && Number(playerID) === Number(battle.attackerID);
-        const facts = { phase: "attack", playerID, success: winning,
+        const facts = { phase: "attack", playerID, success: winning, ...(policeTarget ? { policeTarget: true } : {}),
             captureCredit,
-            territory: Number(battle.toTerrID) % 10, targetOwner: oldOwner > 0 && oldOwner !== Number(playerID) ? "opponent" : "other",
+            territory: Number(battle.toTerrID) % 10, targetOwner: policeTarget ? "police"
+                : targetWasPlayer && oldOwner !== Number(playerID) ? "opponent" : "other",
             enemyBandits: defenderStart, enemyBanditsLost, playerBandits, playerBanditsLost,
             monopoly: !captureCredit ? "none" : oldOwnerHadMonopoly ? "breakOpponent" : ownerAfterCaptureHasMonopoly ? "gain" : "none",
             recapturedTerritory: recaptured, ...(battle.isDoubleAttack && Number(playerID) !== Number(battle.attackerID) ? { doubleAttack: "accept" } : {}) };
@@ -971,5 +1260,37 @@ export async function client_chooseBossRetreat(socket, request) {
     await updateMemoryValue(roomsDB, roomInfo.id, "playersState", roomInfo.playersState);
     await broadcastBattle(roomInfo, battle, battle.status === "complete" ? "battleComplete" : "bossRetreatChoices");
     if (battle.status === "complete" && !roomInfo.gameState.gloryWinner) await advanceRoomPhase(roomInfo, "attack");
+}
+
+export async function client_chooseDoubleAttackGlory(socket, request = {}) {
+    const playerID = Number(getPlayerId(socket));
+    const roomInfo = roomsDB.get(numericId(request.roomID));
+    const pending = roomInfo?.gameState?.pendingDoubleAttackGlory;
+    if (!roomInfo || !pending || Number(pending.organizerID) !== playerID
+        || String(pending.battleID) !== String(request.battleID)) {
+        return sendError(playerID, "doubleAttackGloryUnavailable", "Выбор славы для этой атаки уже недоступен.");
+    }
+    const organizer = getPlayer(roomInfo, playerID);
+    const helper = getPlayer(roomInfo, pending.helperID);
+    if (!organizer || !helper) return sendError(playerID, "doubleAttackGloryUnavailable", "Игрок атаки не найден.");
+    const share = Boolean(request.share);
+    if (share) {
+        if ((Number(organizer.gloryPoints) || 0) < 1) return sendError(playerID, "doubleAttackGloryUnavailable", "Невозможно передать очко славы.");
+        organizer.gloryPoints = (Number(organizer.gloryPoints) || 0) - 1;
+        helper.gloryPoints = (Number(helper.gloryPoints) || 0) + 1;
+    }
+    delete roomInfo.gameState.pendingDoubleAttackGlory;
+    const savedPlayers = await updateMemoryValue(roomsDB, roomInfo.id, "playersState", roomInfo.playersState);
+    const savedGameState = await updateMemoryValue(roomsDB, roomInfo.id, "gameState", roomInfo.gameState);
+    if (!savedPlayers || !savedGameState) {
+        sendError(playerID, "doubleAttackGlorySaveFailed", "Не удалось сохранить решение о славе.");
+        return;
+    }
+    await sendALL_roomUPD("gloryShare", {
+        roomID: roomInfo.id, battleID: pending.battleID, share,
+        organizerID: playerID, helperID: Number(helper.id),
+        organizerGlory: Number(organizer.gloryPoints) || 0,
+        helperGlory: Number(helper.gloryPoints) || 0
+    });
 }
 

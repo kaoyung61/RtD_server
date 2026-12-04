@@ -42,14 +42,10 @@ export async function withRoomStateLock(roomID, action) {
 export function publicBattleState(battle) {
     if (!battle) return null;
     const { id, roomID, attackerID, defenderID, fromTerrID, toTerrID, status, winner, isDoubleAttack,
-        nextAttackerRollerID, coAttackerIDs, helperFromTerrID,
-        attacker, defender, selectedBandits, selectedBoss, selectedGeneralIndex,
-        defenderCanRetreat, retreatOptions, retreatingSide, pendingBossRetreat, gloryAwards,
+        nextAttackerRollerID, attacker, defender,
+        defenderCanRetreat, retreatOptions, retreatingSide, pendingBossRetreat, gloryAwards, glorySharePending,
+        pendingRetreatRequest, pendingBackshot, backshotResult,
         rollReadyPlayers, rounds } = battle;
-    const totalBanditLosses = (rounds ?? []).reduce((total, round) => ({
-        attacker: total.attacker + (Number(round.attackerLosses?.bandits) || 0),
-        defender: total.defender + (Number(round.defenderLosses?.bandits) || 0)
-    }), { attacker: 0, defender: 0 });
     const summarizeLosses = side => {
         const summary = { bandits: 0, generals: 0, boss: false, byPlayer: [] };
         const byPlayer = new Map();
@@ -74,14 +70,22 @@ export function publicBattleState(battle) {
         attacker: summarizeLosses("attacker"),
         defender: summarizeLosses("defender")
     };
+    const sourceRound = rounds?.[rounds.length - 1] ?? null;
+    const currentRound = sourceRound ? {
+        roundNumber: sourceRound.roundNumber,
+        attackerRolls: sourceRound.attackerRolls,
+        defenderRolls: sourceRound.defenderRolls,
+        attackerLosses: sourceRound.attackerLosses,
+        attackerRollerID: sourceRound.attackerRollerID,
+        defenderLosses: sourceRound.defenderLosses
+    } : null;
     return {
         id, roomID, attackerID, defenderID, fromTerrID, toTerrID, status, winner, isDoubleAttack,
-        nextAttackerRollerID, coAttackerIDs, helperFromTerrID,
-        attacker, defender, selectedBandits, selectedBoss, selectedGeneralIndex,
-        defenderCanRetreat, retreatOptions, retreatingSide, pendingBossRetreat, gloryAwards,
-        totalBanditLosses, totalLosses,
+        nextAttackerRollerID, attacker, defender,
+        defenderCanRetreat, retreatOptions, retreatingSide, pendingBossRetreat, gloryAwards, glorySharePending,
+        pendingRetreatRequest, pendingBackshot, backshotResult, totalLosses,
         rollReadyPlayers: rollReadyPlayers ?? [],
-        currentRound: rounds?.[rounds.length - 1] ?? null
+        currentRound
     };
 }
 

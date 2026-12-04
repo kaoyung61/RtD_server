@@ -5,6 +5,7 @@ import { registerPlayer, getPlayerId} from "../serverNetwork.js";
 import { playersDB, roomsDB, mapsDB, playerSockets, activeBattles, publicBattleState } from "../serverMemory.js";
 import { readMemoryValue } from "../serverMemory.js";
 import { setupTargetsForRoom } from "./serverGameSetupUtils.js";
+import { logRoom, roomActorName } from "../roomLogger.js";
 
 
 
@@ -18,7 +19,7 @@ export async function client_loginOnServer(socket, data) {
     let player = [...playersDB.values()].find(item => String(item.login ?? "").trim().toLowerCase() === normalizedLogin);
     //console.log("CR_loginClient: player:", player);
     if (player && verifyPassword(data.password, player.password)) {
-        sendToSocket(socket, { command: "token", token: player.token });
+        sendToSocket(socket, { command: "token", token: player.token, playerID: Number(player.id) });
         //registerPlayer(socket, Number(player.id));
         //sendLobby(socket, player.token);
     } else {
@@ -38,7 +39,8 @@ export async function client_authoriseOnServer(socket, data) {
         return false;
     }
 
-    registerPlayer(socket, Number(playerID));
+    const sessionRole = data?.sessionRole === "secondary" ? "secondary" : "primary";
+    if (!registerPlayer(socket, Number(playerID), sessionRole)) return false;
     sendToSocket(socket, { command: "auth", success: true,playerID: playerID });
     sendPendingRoomInvitations(Number(playerID));
     //console.log("Authorisation successful");
@@ -126,11 +128,11 @@ export async function client_connectRoom(socket, request) {
         };
         sendToPlayer(playerID, { command: "RoomConnection", room: room, playerID: Number(playerID) });
         //sendRoomState(playerID, roomID);
-        console.log("[ROOM] Player _" + playerID + "_ connected to room _" + room.id + "_");
+        logRoom(room.id, "PLAYER_CONNECTED", { playerID: Number(playerID), player: roomActorName(roomsDB.get(Number(room.id)), playerID) });
 
     } else {
         sendToPlayer(playerID, { command: "errRoomConnection", text: "Player is not allowed to connect to this room" });
-        console.log("[ROOM] Error: Player _" + playerID + "_ is not allowed to connect to room _" + roomID + "_");
+        logRoom(roomID, "PLAYER_CONNECTION_REJECTED", { playerID: Number(playerID) });
     }
     //console.log("client_connectRoom end");
 }
@@ -145,6 +147,7 @@ export async function client_requestLobby(socket, request) {
 
 const roomMembershipLocks = new Set();
 const playerColors = ["#c83c35", "#3576c8", "#3b9c58", "#b77a25", "#8a55b4", "#d14f8c", "#279b9b", "#717a83"];
+let roomUpdateSequence = 0;
 
 function roomSummary(room) {
     return {
@@ -403,10 +406,13 @@ export async function client_requestQuestHand(socket, request = {}) {
     sendPlayerQuestHand(playerID, roomID);
 }
 
-function publicActiveTurn(activeTurn) {
-    const safeTurn = { ...(activeTurn ?? {}) };
-    delete safeTurn.activeBattle;
-    return safeTurn;
+export function publicActiveTurn(activeTurn) {
+    const turn = activeTurn ?? {};
+    const undoSnapshot = turn.phaseUndoSnapshot;
+    const phaseUndo = undoSnapshot
+        ? { phase: undoSnapshot.phase, playerID: undoSnapshot.playerID }
+        : turn.phaseUndo ?? null;
+    return { hire: turn.hire ?? [], phaseUndo };
 }
 
 
@@ -429,7 +435,13 @@ export async function sendRoomState(playerID, RoomID) {
     gameState.activePlayer = typeof gameState.activePlayer === "number"
         ? gameSettings.playerOrder[gameState.activePlayer-1] : gameState.activePlayer;
     if (gameState.setup && gameState.setup.stage !== "complete") {
-        gameState.setup.targets = setupTargetsForRoom(roomsDB.get(roomID), gameState.setup.activePlayer);
+        const setupPlayerID = Number(gameState.setup.activePlayer);
+        const setupPlayerIndex = gameSettings.playerOrder.findIndex(id => Number(id) === setupPlayerID);
+        if (setupPlayerIndex >= 0) {
+            gameState.setup.playerIndex = setupPlayerIndex;
+            gameState.activePlayer = setupPlayerID;
+        }
+        gameState.setup.targets = setupTargetsForRoom(roomsDB.get(roomID), setupPlayerID);
     }
 
     let dataToSend = {
@@ -446,22 +458,18 @@ export async function sendRoomState(playerID, RoomID) {
     };
     sendToPlayer(playerID, { command: "roomState", data: dataToSend })
     const { sendPlayerQuestHand } = await import("./serverQuests.js");
-    for (const member of roomsDB.get(roomID)?.playersState ?? []) {
-        const memberID = Number(member.id);
-        if (playerSockets.has(memberID)) sendPlayerQuestHand(memberID, roomID);
-    }
+    sendPlayerQuestHand(playerID, roomID);
     //sendToSocket(socket, { command: "roomState", data: dataToSend });
 
 }
 
 
 export async function sendALL_roomUPD(type, requestData){
-    console.log("[ FUNC ] serverLoginRequest_sendALL_roomUPD");
-    console.log(requestData);
     let roomID = (requestData.roomID ?? requestData.id);
     let roomInfo = await readMemoryValue(roomsDB, "id", Number(roomID), "*");
     //console.log(roomInfo);
     let dataToSend = {
+        updateID: `${Date.now().toString(36)}-${(++roomUpdateSequence).toString(36)}`,
         phase: type,
         updInfo:requestData
     };

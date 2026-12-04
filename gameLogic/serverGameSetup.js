@@ -1,7 +1,7 @@
 import { getPlayerId, sendToPlayer } from "../serverNetwork.js";
 import { roomsDB, activeBattles } from "../serverMemory.js";
 import { writeDatabaseObject } from "../serverDatabase.js";
-import { sendALL_roomUPD } from "./serverLoginRequest.js";
+import { sendALL_roomUPD, publicActiveTurn } from "./serverLoginRequest.js";
 import { mapForRoom, setupTargetsForRoom } from "./serverGameSetupUtils.js";
 import { calculatePlayerBalance } from "./serverGameLogic.js";
 import { resetQuestDeck, sendStateQuestEvidence } from "./serverQuests.js";
@@ -21,6 +21,17 @@ function sendError(playerID, text) {
     sendToPlayer(playerID, { command: "battleError", text });
 }
 
+function syncSetupTurn(room) {
+    const setup = room.gameState?.setup;
+    const playerOrder = room.gameSettings?.playerOrder ?? [];
+    if (!setup || !playerOrder.length) return false;
+    const playerIndex = playerOrder.findIndex(id => n(id) === n(setup.activePlayer));
+    if (playerIndex < 0) return false;
+    setup.playerIndex = playerIndex;
+    room.gameState.activePlayer = playerIndex + 1;
+    return true;
+}
+
 function publicRoomState(room) {
     const gameState = structuredClone(room.gameState);
     const settings = room.gameSettings;
@@ -29,7 +40,12 @@ function publicRoomState(room) {
     gameState.activePlayer = typeof gameState.activePlayer === "number"
         ? settings.playerOrder[gameState.activePlayer - 1] : gameState.activePlayer;
     if (gameState.setup && gameState.setup.stage !== "complete") {
-        const setupPlayerID = gameState.setup?.activePlayer;
+        const setupPlayerID = n(gameState.setup.activePlayer);
+        const playerIndex = settings.playerOrder.findIndex(id => n(id) === setupPlayerID);
+        if (playerIndex >= 0) {
+            gameState.setup.playerIndex = playerIndex;
+            gameState.activePlayer = setupPlayerID;
+        }
         gameState.setup.targets = setupTargetsForRoom(room, setupPlayerID);
     }
     return {
@@ -41,12 +57,12 @@ function publicRoomState(room) {
         gameSettings: settings,
         playersState: room.playersState,
         territoriesState: room.territoriesState,
-        activeTurn: room.activeTurn,
+        activeTurn: publicActiveTurn(room.activeTurn),
         activeBattle: null
     };
 }
 
-async function persistAndBroadcast(room, playerID, resetBattle = false) {
+async function persistAndBroadcast(room, playerID, resetBattle = false, setupDelta = null) {
     const values = {
         gameState: room.gameState,
         playersState: room.playersState,
@@ -60,35 +76,35 @@ async function persistAndBroadcast(room, playerID, resetBattle = false) {
     Object.assign(room, values);
     roomsDB.set(n(room.id), room);
     if (resetBattle) activeBattles.delete(n(room.id));
-    const state = publicRoomState(room);
-    await sendALL_roomUPD("initialSetup", { roomID: room.id, roomState: state });
-    for (const playerID of Object.keys(room.questState?.hands ?? {})) {
-        const { sendPlayerQuestHand } = await import("./serverQuests.js");
-        sendPlayerQuestHand(playerID, room.id);
+    if (setupDelta) await sendALL_roomUPD("initialSetup", setupDelta);
+    else await sendALL_roomUPD("initialSetup", { roomID: room.id, roomState: publicRoomState(room) });
+    if (resetBattle) {
+        for (const playerID of Object.keys(room.questState?.hands ?? {})) {
+            const { sendPlayerQuestHand } = await import("./serverQuests.js");
+            sendPlayerQuestHand(playerID, room.id);
+        }
     }
     return true;
 }
 
-function diceD8() {
-    return Math.floor(Math.random() * 8) + 1;
+function drawFreeTerritory(byRegion, used, regionOrder = null) {
+    const availableRegions = (regionOrder ?? [...byRegion.keys()])
+        .filter(region => (byRegion.get(region) ?? []).some(id => !used.has(id)));
+    if (!availableRegions.length) return null;
+    const region = availableRegions[Math.floor(Math.random() * availableRegions.length)];
+    const territoryIDs = (byRegion.get(region) ?? []).filter(id => !used.has(id));
+    const territoryID = territoryIDs[Math.floor(Math.random() * territoryIDs.length)];
+    used.add(territoryID);
+    return { region, territoryID };
 }
 
-function drawFreeTerritory(byRegion, used, regionOrder = null) {
-    const availableRegions = regionOrder ?? [...byRegion.keys()];
-    for (let attempt = 0; attempt < 256; attempt += 1) {
-        const region = regionOrder
-            ? regionOrder[Math.floor(Math.random() * regionOrder.length)]
-            : diceD8();
-        if (!availableRegions.includes(region)) continue;
-        const territoryIDs = byRegion.get(region) ?? [];
-        if (!territoryIDs.length) continue;
-        const territoryID = territoryIDs[diceD8() - 1];
-        if (territoryID !== undefined && !used.has(territoryID)) {
-            used.add(territoryID);
-            return { region, territoryID };
-        }
+function shuffle(values) {
+    const result = [...values];
+    for (let index = result.length - 1; index > 0; index -= 1) {
+        const other = Math.floor(Math.random() * (index + 1));
+        [result[index], result[other]] = [result[other], result[index]];
     }
-    return null;
+    return result;
 }
 
 export async function client_startNewGame(socket, requestData = {}) {
@@ -124,13 +140,18 @@ async function startNewGame(socket, requestData = {}) {
     const byRegion = new Map();
     for (const territory of mapTerritories) {
         const region = n(territory.region);
+        const territoryID = n(territory.id);
+        if (!Number.isInteger(region) || region < 1 || region > 9
+            || !Number.isInteger(territoryID) || Math.floor(territoryID / 10) !== region
+            || territoryID % 10 < 1 || territoryID % 10 > 9) {
+            return sendError(playerID, "Проверьте карту: ID территории должен содержать номер района и номер территории от 1 до 9.");
+        }
         if (!byRegion.has(region)) byRegion.set(region, []);
-        byRegion.get(region).push(n(territory.id));
+        byRegion.get(region).push(territoryID);
     }
     for (const ids of byRegion.values()) ids.sort((a, b) => a - b);
-    if (byRegion.size !== 8 || Array.from({ length: 8 }, (_, index) => index + 1).some(region => !byRegion.has(region))
-        || [...byRegion.values()].some(ids => ids.length !== 8)) {
-        return sendError(playerID, "Для расстановки броском 2d8 нужна карта из 8 районов по 8 территорий.");
+    if (new Set(mapTerritories.map(item => n(item.id))).size !== mapTerritories.length) {
+        return sendError(playerID, "Проверьте карту: ID территорий должны быть уникальными.");
     }
 
     const initialBandits = Math.floor(n(settings.initialBandits));
@@ -139,8 +160,11 @@ async function startNewGame(socket, requestData = {}) {
     const startingMoney = n(settings.startingMoney);
     if (!Number.isFinite(initialBandits) || !Number.isFinite(policeBandits) || !Number.isFinite(departmentCount)
         || initialBandits < 1 || policeBandits < 1 || departmentCount < 0 || startingMoney < 0
-        || !Number.isFinite(startingMoney) || departmentCount > byRegion.size) {
+        || !Number.isFinite(startingMoney)) {
         return sendError(playerID, "Проверьте настройки стартовых бандитов, денег и полицейских департаментов.");
+    }
+    if (departmentCount + playerOrder.length > mapTerritories.length) {
+        return sendError(playerID, "На карте недостаточно территорий для полицейских департаментов и стартовых позиций игроков.");
     }
 
     const used = new Set();
@@ -148,14 +172,12 @@ async function startNewGame(socket, requestData = {}) {
         id: n(territory.id), owner: 0, region: n(territory.region), bandits: 0, activeBandits: 0
     }));
     const territoryByID = new Map(territories.map(territory => [territory.id, territory]));
-    const unusedRegions = [...byRegion.keys()].sort((a, b) => a - b);
+    const departmentRegionOrder = shuffle([...byRegion.keys()]);
     const departmentRolls = [];
     for (let index = 0; index < departmentCount; index += 1) {
-        if (!unusedRegions.length) return sendError(playerID, "Недостаточно районов для расстановки департаментов.");
-        const regionIndex = Math.floor(Math.random() * unusedRegions.length);
-        const region = unusedRegions.splice(regionIndex, 1)[0];
-        const placement = drawFreeTerritory(byRegion, used, [region]);
-        if (!placement) return sendError(playerID, `Не удалось выбрать территорию департамента в районе ${region}.`);
+        const firstPassRegion = index < departmentRegionOrder.length ? [departmentRegionOrder[index]] : null;
+        const placement = drawFreeTerritory(byRegion, used, firstPassRegion);
+        if (!placement) return sendError(playerID, "Не хватает свободных территорий для расстановки полицейских департаментов.");
         const territory = territoryByID.get(placement.territoryID);
         territory.owner = -2;
         territory.bandits = policeBandits * 2;
@@ -204,7 +226,7 @@ async function startNewGame(socket, requestData = {}) {
     room.territoriesState = territories;
     room.playersState = playersState;
     room.gameState = { turnNumber: 1, activePhase: "setup", activePlayer: setup.playerIndex + 1, policeLevel: 0, setup };
-    room.activeTurn = { hire: [], move: [], attack: [], balance: [], attackOccurred: false };
+    room.activeTurn = { hire: [], move: [], attack: [], balance: [], attackOccurred: false, policeEscalationAttackCount: 0, policeAttackOccurred: false };
     try { await resetQuestDeck(room); }
     catch (error) { return sendError(playerID, error?.message || "Не удалось создать колоду квестов."); }
     return persistAndBroadcast(room, playerID, true);
@@ -224,6 +246,7 @@ async function setupPlacement(socket, requestData = {}) {
     if (room.gameState?.activePhase !== "setup" || !setup || setup.stage === "complete") {
         return sendError(playerID, "Стартовая расстановка уже завершена.");
     }
+    syncSetupTurn(room);
     if (n(setup.activePlayer) !== playerID) return sendError(playerID, "Сейчас очередь другого игрока.");
 
     const targetID = n(requestData.territoryID);
@@ -283,10 +306,35 @@ async function setupPlacement(socket, requestData = {}) {
         }
     }
 
-    if (room.gameState.activePhase === "setup") {
-        room.gameState.activePlayer = setup.playerIndex + 1;
+    if (room.gameState.activePhase === "setup") syncSetupTurn(room);
+    const activePlayer = typeof room.gameState.activePlayer === "number"
+        ? Number(room.gameSettings.playerOrder[room.gameState.activePlayer - 1]) : Number(room.gameState.activePlayer);
+    const player = room.playersState.find(item => n(item.id) === playerID);
+    const updatedPlayers = [player];
+    if (startingBalance) {
+        const balancePlayer = room.playersState.find(item => n(item.id) === n(room.gameSettings.playerOrder[0]));
+        if (balancePlayer && balancePlayer !== player) updatedPlayers.push(balancePlayer);
     }
-    const saved = await persistAndBroadcast(room, playerID);
+    const setupDelta = {
+        roomID: room.id,
+        gameState: {
+            activePhase: typeof room.gameState.activePhase === "number"
+                ? room.gameSettings.phaseOrder[room.gameState.activePhase] : room.gameState.activePhase,
+            activePlayer,
+            turnNumber: room.gameState.turnNumber,
+            setup: room.gameState.setup ? {
+                stage: room.gameState.setup.stage,
+                activePlayer: room.gameState.setup.activePlayer,
+                playerIndex: room.gameState.setup.playerIndex,
+                remainingBandits: room.gameState.setup.remainingBandits,
+                targets: setupTargetsForRoom(room, room.gameState.setup.activePlayer)
+            } : null
+        },
+        activeTurn: publicActiveTurn(room.activeTurn),
+        players: updatedPlayers.map(item => ({ id: item.id, generals: item.generals, boss: item.boss, balance: item.balance })),
+        territory: { id: territory.id, owner: territory.owner, bandits: territory.bandits, activeBandits: territory.activeBandits }
+    };
+    const saved = await persistAndBroadcast(room, playerID, false, setupDelta);
     if (!saved) return;
     if (startingBalance) {
         await sendStateQuestEvidence(room, "setup");
@@ -295,7 +343,8 @@ async function setupPlacement(socket, requestData = {}) {
             activePlayer: n(room.gameSettings.playerOrder[0]),
             activePhase: "balance",
             policeLevel: room.gameState.policeLevel,
-            balance: startingBalance
+            balance: startingBalance,
+            roomDelta: { gameState: { changes: {}, unset: [] }, players: [], territories: [], activeTurn: publicActiveTurn(room.activeTurn) }
         });
     }
     return true;
