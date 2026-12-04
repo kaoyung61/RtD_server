@@ -1,6 +1,12 @@
 import { WebSocketServer, WebSocket } from "ws";
 import { clientRequest } from "./serverRequestFromClient.js";
-import {playersDB, roomsDB, mapsDB, playerSockets, socketPlayers} from "./serverMemory.js";
+import {playersDB, roomsDB, mapsDB, playerSockets, socketPlayers, withRoomStateLock} from "./serverMemory.js";
+
+const roomMutationCommands = new Set([
+    "requestNextPhase", "choosePrisonRelease", "requestMove", "requestAttack", "battleRoll",
+    "battleDefenderDecision", "requestBattleRetreat", "chooseBattleRetreat", "chooseBossRetreat",
+    "requestHire", "requestDoubleAttack", "respondDoubleAttack", "startNewGame", "setupPlacement", "claimQuest"
+]);
 
 export function startWebSocket(server) {
     const wss = new WebSocketServer({ server });
@@ -12,7 +18,10 @@ export function startWebSocket(server) {
         socket.on("message", message => {
             console.log("[IN ]", message.toString());
             try {
-                receiveMessage(socket, JSON.parse(message.toString()));
+                void receiveMessage(socket, JSON.parse(message.toString())).catch(error => {
+                    console.error("[REQUEST] ERROR:", error);
+                    sendToSocket(socket, { command: "message", text: "Server could not process the request." });
+                });
             } catch (error) {
                 console.log("[IN  ] ERROR:", error);
                 sendToSocket(socket, { type: "error", data: "Server error" });
@@ -82,6 +91,11 @@ function disconnectPlayer(socket) {
     console.log(`[DISCONNECT] Player '${playerId}' disconnected`);
 }
 
-function receiveMessage(socket, data) {
-    clientRequest(socket, data);
+async function receiveMessage(socket, data) {
+    const roomID = Number(data?.data?.roomID);
+    if (roomMutationCommands.has(data?.command) && Number.isFinite(roomID)) {
+        await withRoomStateLock(roomID, () => clientRequest(socket, data));
+        return;
+    }
+    await clientRequest(socket, data);
 }

@@ -1,0 +1,281 @@
+import { randomUUID } from "node:crypto";
+import { roomsDB, mapsDB, withRoomStateLock } from "../serverMemory.js";
+import { writeDatabaseObject } from "../serverDatabase.js";
+import { getPlayerId, sendToPlayer } from "../serverNetwork.js";
+import { sendALL_roomUPD } from "./serverLoginRequest.js";
+import { awardGlory } from "./glory.js";
+
+const num = value => Number(value);
+const roomLocks = new Map();
+const clone = value => structuredClone(value);
+
+async function withQuestRoomLock(roomID, action) {
+    const key = num(roomID);
+    const previous = roomLocks.get(key) ?? Promise.resolve();
+    let release;
+    const currentLock = new Promise(resolve => { release = resolve; });
+    const chain = previous.then(() => currentLock);
+    roomLocks.set(key, chain);
+    await previous;
+    try { return await action(); }
+    finally {
+        release();
+        if (roomLocks.get(key) === chain) roomLocks.delete(key);
+    }
+}
+
+function shuffle(items) {
+    for (let i = items.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [items[i], items[j]] = [items[j], items[i]];
+    }
+    return items;
+}
+
+export function createQuestState(room, map) {
+    const definitions = Array.isArray(map?.quests) ? map.quests : [];
+    if (!definitions.length) throw new Error("В выбранной карте нет колоды квестов.");
+    const drawPile = [];
+    for (const definition of definitions) {
+        const quantity = Math.floor(num(definition.quantity));
+        if (!Number.isFinite(quantity) || quantity < 1 || !definition.condition || !definition.phase) {
+            throw new Error(`Некорректное описание квеста ${definition.id ?? "?"}.`);
+        }
+        for (let i = 0; i < quantity; i++) drawPile.push({ instanceId: randomUUID(), questId: definition.id, definition: clone(definition) });
+    }
+    shuffle(drawPile);
+    for (const card of drawPile) card.issuedAfterSeq = 0;
+    const players = (room.gameSettings?.playerOrder ?? []).map(num);
+    if (drawPile.length < players.length * 3) throw new Error("В колоде недостаточно карточек для раздачи.");
+    const hands = Object.fromEntries(players.map(id => [id, drawPile.splice(0, 3)]));
+    const playerTurnSerials = Object.fromEntries(players.map(id => [String(id), 0]));
+    return { schemaVersion: 1, deckId: randomUUID(), drawPile, hands, events: [], recaptureWindows: [], playerTurnSerials, claimedTurns: {} };
+}
+
+function ensureQuestTurnTracking(state, room) {
+    state.deckId ??= randomUUID();
+    const playerIDs = (room?.gameSettings?.playerOrder ?? []).map(num);
+    if (!state.playerTurnSerials || typeof state.playerTurnSerials !== "object") {
+        state.playerTurnSerials = Object.fromEntries(playerIDs.map(id => [String(id), 1]));
+    }
+    state.claimedTurns ??= {};
+    for (const id of playerIDs) {
+        const key = String(id);
+        if (!Object.hasOwn(state.playerTurnSerials, key) || !Number.isFinite(Number(state.playerTurnSerials[key]))) state.playerTurnSerials[key] = 1;
+    }
+}
+
+export function sendPlayerQuestHand(playerID, roomID) {
+    const room = roomsDB.get(num(roomID));
+    const hand = room?.questState?.hands?.[String(num(playerID))];
+    if (hand) {
+        ensureQuestTurnTracking(room.questState, room);
+        sendToPlayer(num(playerID), { command: "questHand", roomID: num(roomID), cards: clone(hand),
+            turnSerial: Number(room.questState.playerTurnSerials[String(num(playerID))]) || 0,
+            deckId: room.questState.deckId });
+    }
+}
+
+export async function resetQuestDeck(room) {
+    const normalize = value => String(value).replace(/\.(png|jpg|jpeg|webp)$/i, "").replace(/_map$/i, "")
+        .replace(/(?:_2)?_small$/i, "").replace(/_2$/i, "");
+    const map = [...mapsDB.values()].find(item => item.name === room.map || String(item.id) === String(room.map))
+        ?? [...mapsDB.values()].find(item => normalize(item.name) === normalize(room.map));
+    room.questState = createQuestState(room, map);
+}
+
+export function recordQuestEvent(room, event) {
+    const state = room?.questState;
+    if (!state) return null;
+    ensureQuestTurnTracking(state, room);
+    const playerID = num(event.playerID);
+    const turnSerial = Number(state.playerTurnSerials[String(playerID)]) || 0;
+    const item = { ...clone(event), eventId: randomUUID(), seq: (state.events.at(-1)?.seq ?? 0) + 1,
+        turnSerial, deckId: state.deckId };
+    state.events.push(item);
+    if (state.events.length > 500) state.events.splice(0, state.events.length - 500);
+    return item;
+}
+
+export async function sendQuestEvidence(room, event) {
+    return withQuestRoomLock(room.id, async () => {
+        const record = recordQuestEvent(room, event);
+        if (!record) return;
+        const saved = await writeDatabaseObject("rooms", "id", room.id, { questState: room.questState });
+        if (!saved) {
+            console.error(`[QUEST] Could not persist evidence ${record.eventId} for room ${room.id}.`);
+            return;
+        }
+        sendToPlayer(num(record.playerID), { command: "questEvidence", roomID: num(room.id), event: clone(record) });
+    });
+}
+
+export async function sendStateQuestEvidence(room, completedPhase) {
+    return withQuestRoomLock(room.id, async () => {
+        if (!room?.questState) return;
+        const evidence = (room.playersState ?? []).map(player => {
+            const playerID = num(player.id);
+            return recordQuestEvent(room, { phase: "state", completedPhase, playerID, ...stateFacts(room, playerID) });
+        }).filter(Boolean);
+        const saved = await writeDatabaseObject("rooms", "id", room.id, { questState: room.questState });
+        if (!saved) {
+            console.error(`[QUEST] Could not persist state evidence for room ${room.id}.`);
+            return;
+        }
+        for (const event of evidence) {
+            sendToPlayer(num(event.playerID), { command: "questEvidence", roomID: num(room.id), event: clone(event) });
+        }
+    });
+}
+
+export async function noteTerritoryCapture(room, territoryID, previousOwner, newOwner, recaptured = false) {
+    return withQuestRoomLock(room.id, async () => {
+        const state = room?.questState;
+        if (!state) return;
+        state.recaptureWindows ??= [];
+        const index = state.recaptureWindows.findIndex(item => num(item.territoryID) === num(territoryID) && num(item.playerID) === num(newOwner));
+        if (recaptured && index >= 0) state.recaptureWindows.splice(index, 1);
+        else if (num(previousOwner) > 0 && num(previousOwner) !== num(newOwner)) {
+            state.recaptureWindows = state.recaptureWindows.filter(item => !(num(item.territoryID) === num(territoryID) && num(item.playerID) === num(previousOwner)));
+            state.recaptureWindows.push({ territoryID: num(territoryID), playerID: num(previousOwner) });
+        }
+        const saved = await writeDatabaseObject("rooms", "id", room.id, { questState: state });
+        if (!saved) console.error(`[QUEST] Could not persist recapture window for room ${room.id}.`);
+    });
+}
+
+export async function expireRecaptureWindows(room, playerID) {
+    return withQuestRoomLock(room.id, async () => {
+        if (room?.questState?.recaptureWindows) {
+            room.questState.recaptureWindows = room.questState.recaptureWindows.filter(item => num(item.playerID) !== num(playerID));
+            const saved = await writeDatabaseObject("rooms", "id", room.id, { questState: room.questState });
+            if (!saved) console.error(`[QUEST] Could not expire recapture window for room ${room.id}.`);
+        }
+    });
+}
+
+function parseComparator(value) {
+    if (typeof value === "number") return actual => actual === value;
+    if (typeof value !== "string") return null;
+    const match = value.match(/^\s*(<=|>=|<|>|=)?\s*(-?\d+)\s*$/);
+    if (!match) return null;
+    const op = match[1] || "="; const expected = Number(match[2]);
+    return actual => ({ "<": actual < expected, ">": actual > expected, "<=": actual <= expected,
+        ">=": actual >= expected, "=": actual === expected })[op];
+}
+
+function stateFacts(room, playerID) {
+    const player = room.playersState.find(item => num(item.id) === playerID);
+    const owned = room.territoriesState.filter(item => num(item.owner) === playerID);
+    return {
+        bandits: owned.reduce((sum, item) => sum + (num(item.bandits) || 0), 0)
+            + (Array.isArray(player?.prisoners) ? player.prisoners : []).reduce((sum, item) => sum + (num(item.bandits) || 0), 0),
+        districts: new Set(owned.map(item => num(item.region)).filter(Number.isFinite)).size,
+        monopoly: (() => {
+            const byRegion = new Map();
+            for (const territory of room.territoriesState.filter(item => num(item.id) > 0)) {
+                const region = num(territory.region); const count = byRegion.get(region) ?? { total: 0, mine: 0 };
+                count.total++; if (num(territory.owner) === playerID) count.mine++;
+                byRegion.set(region, count);
+            }
+            return [...byRegion.values()].some(item => item.total === 8 && item.mine === 8);
+        })()
+    };
+}
+
+function eventMatches(condition, event) {
+    for (const [key, expected] of Object.entries(condition)) {
+        if (key === "success") { if (Boolean(event.success) !== Boolean(expected)) return false; continue; }
+        if (expected === true) { if (!event[key]) return false; continue; }
+        if (typeof expected === "string" && !/^\s*(<=|>=|<|>|=)?\s*-?\d+\s*$/.test(expected)) {
+            if (event[key] !== expected) return false;
+            continue;
+        }
+        const comparator = parseComparator(expected);
+        if (!comparator || !comparator(Number(event[key]) || 0)) return false;
+    }
+    if (condition.success === true && (condition.territory !== undefined || condition.targetOwner !== undefined
+        || condition.monopoly !== undefined || condition.recapturedTerritory === true) && event.captureCredit !== true) return false;
+    return true;
+}
+
+function validateClaim(room, playerID, card, eventId) {
+    const { phase, condition } = card.definition;
+    if (phase === "state") {
+        if (eventId) {
+            const event = room.questState.events.find(item => item.eventId === eventId && num(item.playerID) === playerID && item.phase === "state");
+            return Boolean(event && Number(event.seq) > Number(card.issuedAfterSeq ?? 0) && eventMatches(condition, event));
+        }
+        const facts = stateFacts(room, playerID);
+        return Object.entries(condition).every(([key, expected]) => {
+            if (expected === true) return Boolean(facts[key]);
+            const compare = parseComparator(expected);
+            return compare ? compare(Number(facts[key]) || 0) : false;
+        });
+    }
+    const event = room.questState.events.find(item => item.eventId === eventId && num(item.playerID) === playerID && item.phase === phase);
+    if (!event || Number(event.seq) <= Number(card.issuedAfterSeq ?? 0)) return false;
+    if (!eventMatches(condition, event)) return false;
+    return true;
+}
+
+export async function client_claimQuest(socket, request) {
+    request ??= {};
+    const playerID = num(getPlayerId(socket)); const roomID = num(request?.roomID);
+    return withRoomStateLock(roomID, () => withQuestRoomLock(roomID, async () => {
+      try {
+        const current = roomsDB.get(roomID);
+        if (!current || !(current.playersState ?? []).some(player => num(player.id) === playerID)) return;
+        const room = clone(current); const state = room.questState;
+        if (!state) return sendToPlayer(playerID, { command: "questResult", roomID, ok: false,
+            instanceId: request?.instanceId, requestDeckId: request?.deckId ?? null,
+            turnSerial: Number(request?.turnSerial) || 0, text: "В этой комнате нет колоды квестов." });
+        ensureQuestTurnTracking(state, room);
+        const currentTurnSerial = Number(state.playerTurnSerials[String(playerID)]) || 0;
+        const sendResult = (ok, extra = {}) => sendToPlayer(playerID, { command: "questResult", roomID, ok,
+            instanceId: request?.instanceId, currentTurnSerial,
+            requestDeckId: request?.deckId ?? null, deckId: state.deckId,
+            turnSerial: Number(request?.turnSerial ?? currentTurnSerial) || currentTurnSerial, ...extra });
+        const hand = state?.hands?.[String(playerID)];
+        if (request.deckId && request.deckId !== state.deckId) {
+            return sendResult(false, { cards: clone(hand ?? []), reason: "staleDeck", text: "Колода квестов обновилась. Откройте актуальные квесты." });
+        }
+        const index = hand?.findIndex(card => card.instanceId === request.instanceId) ?? -1;
+        if (index < 0) return sendResult(false, { text: "Эта карточка уже выполнена или не принадлежит вам." });
+        const card = hand[index];
+        if (!validateClaim(room, playerID, card, request.eventId)) return sendResult(false, { text: "Сервер не подтвердил выполнение квеста." });
+        const evidenceEvent = request.eventId
+            ? state.events.find(item => item.eventId === request.eventId && num(item.playerID) === playerID)
+            : null;
+        const turnSerial = Number(evidenceEvent?.turnSerial ?? currentTurnSerial) || 0;
+        if (turnSerial < 1) return sendResult(false, { turnSerial, text: "Этот ход ещё не начался." });
+        const playerClaims = state.claimedTurns[String(playerID)] ??= {};
+        if (playerClaims[String(turnSerial)]) {
+            return sendResult(false, { turnSerial, reason: "turnLimit", text: "За один свой ход можно засчитать только один квест." });
+        }
+        const [completed] = hand.splice(index, 1);
+        playerClaims[String(turnSerial)] = true;
+        state.drawPile.push(completed);
+        const replacement = state.drawPile.shift();
+        if (replacement) {
+            replacement.issuedAfterSeq = state.events.at(-1)?.seq ?? 0;
+            hand.push(replacement);
+        }
+        const award = awardGlory(room, playerID, 1, `quest:${completed.questId}`);
+        const saved = await writeDatabaseObject("rooms", "id", room.id, { questState: state, playersState: room.playersState, gameState: room.gameState });
+        if (!saved) return sendResult(false, { turnSerial, text: "Не удалось сохранить выполнение квеста." });
+        Object.assign(current, { questState: state, playersState: room.playersState, gameState: room.gameState });
+        sendResult(true, { turnSerial, questId: completed.questId, award, cards: clone(hand), winner: room.gameState.gloryWinner ?? null });
+        try {
+            await sendALL_roomUPD("questScore", { roomID, playersState: room.playersState, gameState: room.gameState });
+        } catch (error) {
+            console.error(`[QUEST] Score broadcast failed for room ${roomID}:`, error?.message ?? error);
+        }
+    } catch (error) {
+        console.error("[QUEST] claim failed:", error);
+        sendToPlayer(playerID, { command: "questResult", roomID, ok: false, instanceId: request?.instanceId,
+            requestDeckId: request?.deckId ?? null, turnSerial: Number(request?.turnSerial) || 0,
+            reason: "error", text: "Ошибка проверки квеста." });
+      }
+    }));
+}

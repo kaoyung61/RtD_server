@@ -1,13 +1,18 @@
 import dotenv from "dotenv";
 import { createClient } from "@supabase/supabase-js";
-import {playersDB, roomsDB, mapsDB, playerSockets, socketPlayers} from "./serverMemory.js";
 
 dotenv.config();
 
-const db = createClient(
-    process.env.SUPABASE_URL,
-    process.env.SUPABASE_KEY
-);
+let db = null;
+
+function getDatabaseClient() {
+    if (db) return db;
+    const url = process.env.SUPABASE_URL;
+    const key = process.env.SUPABASE_KEY;
+    if (!url || !key) throw new Error("Supabase configuration is missing SUPABASE_URL or SUPABASE_KEY.");
+    db = createClient(url, key);
+    return db;
+}
 
 export async function readDatabaseObject(
     table,
@@ -16,18 +21,21 @@ export async function readDatabaseObject(
     resultColumns = "*"
 ) {
 
-    const { data, error } = await db
-        .from(table)
-        .select(resultColumns)
-        .eq(searchColumn, searchValue)
-        .single();
-
-    if (error) {
-        console.error(error);
+    try {
+        const { data, error } = await getDatabaseClient()
+            .from(table)
+            .select(resultColumns)
+            .eq(searchColumn, searchValue)
+            .single();
+        if (error) {
+            console.error(`[DB] Read failed for ${table}: ${error.message}`);
+            return null;
+        }
+        return data;
+    } catch (error) {
+        console.error(`[DB] Read failed for ${table}:`, error?.message ?? error);
         return null;
     }
-
-    return data;
 
 }
 
@@ -56,19 +64,22 @@ export async function writeDatabaseObject(
     values
 ) {
 
-    const { data, error } = await db
-        .from(table)
-        .update(values)
-        .eq(searchColumn, searchValue)
-        .select()
-        .single();
-
-    if (error) {
-        console.error(error);
+    try {
+        const { data, error } = await getDatabaseClient()
+            .from(table)
+            .update(values)
+            .eq(searchColumn, searchValue)
+            .select()
+            .single();
+        if (error) {
+            console.error(`[DB] Update failed for ${table}.${searchColumn}:`, error.message);
+            return null;
+        }
+        return data;
+    } catch (error) {
+        console.error(`[DB] Update failed for ${table}.${searchColumn}:`, error?.message ?? error);
         return null;
     }
-
-    return data;
 
 }
 
@@ -96,25 +107,53 @@ export async function insertDatabaseObject(
     values
 ) {
 
-    const { data, error } = await db
-        .from(table)
-        .insert(values)
-        .select()
-        .single();
-
-    if (error) {
-        console.error(error);
+    try {
+        const { data, error } = await getDatabaseClient()
+            .from(table)
+            .insert(values)
+            .select()
+            .single();
+        if (error) {
+            console.error(`[DB] Insert failed for ${table}:`, error.message);
+            if (error.code === "23505") return { databaseError: "duplicate" };
+            return null;
+        }
+        return data;
+    } catch (error) {
+        console.error(`[DB] Insert failed for ${table}:`, error?.message ?? error);
         return null;
     }
 
-    return data;
+}
 
+export async function deleteDatabaseObject(table, searchColumn, searchValue) {
+    try {
+        const { error } = await getDatabaseClient()
+            .from(table)
+            .delete()
+            .eq(searchColumn, searchValue);
+        if (error) {
+            console.error(`[DB] Delete failed for ${table}.${searchColumn}:`, error.message);
+            return false;
+        }
+        return true;
+    } catch (error) {
+        console.error(`[DB] Delete failed for ${table}.${searchColumn}:`, error?.message ?? error);
+        return false;
+    }
 }
 
 
 export async function readDatabaseTable(tableName) {
-    const { data, error } = await db.from(tableName).select("*");
-
-    if (error) { console.error(`Database error: ${error.message}`); return null; }
-    return data;
+    try {
+        const { data, error } = await getDatabaseClient().from(tableName).select("*");
+        if (error) {
+            console.error(`[DB] Read failed for ${tableName}:`, error.message);
+            return null;
+        }
+        return data;
+    } catch (error) {
+        console.error(`[DB] Read failed for ${tableName}:`, error?.message ?? error);
+        return null;
+    }
 }
