@@ -72,13 +72,13 @@ export async function writeDatabaseObject(
             .select()
             .single();
         if (error) {
-            console.error(`[DB] Update failed for ${table}.${searchColumn}:`, error.message);
-            return null;
+            console.error(`[DB] Update failed for ${table}.${searchColumn}:`, error);
+            return { databaseError: error.message, databaseErrorCode: error.code };
         }
         return data;
     } catch (error) {
-        console.error(`[DB] Update failed for ${table}.${searchColumn}:`, error?.message ?? error);
-        return null;
+        console.error(`[DB] Update failed for ${table}.${searchColumn}:`, error);
+        return { databaseError: error?.message ?? String(error), databaseErrorCode: error?.code };
     }
 
 }

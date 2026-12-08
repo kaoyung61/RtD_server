@@ -339,7 +339,10 @@ export async function client_updateRoomSettings(socket, data = {}) {
     const patch = isLobby ? config : { gameSettings: { ...(room.gameSettings ?? {}), nextGameConfig: config } };
     if (configChanged || passwordChanged) {
         const saved = await writeDatabaseObject("rooms", "id", roomID, patch);
-        if (!saved) return sendRoomActionError(socket, "Не удалось сохранить настройки комнаты.");
+        if (!saved || saved.databaseError) {
+            console.error(`[ROOM SETTINGS] Failed to save room ${roomID}:`, saved?.databaseError ?? "No room row returned");
+            return sendRoomActionError(socket, `Не удалось сохранить настройки комнаты: ${saved?.databaseError ?? "строка комнаты не найдена в базе"}`);
+        }
     }
     Object.assign(room, patch);
     const summary = roomSummary(room);

@@ -76,13 +76,28 @@ async function persistAndBroadcast(room, playerID, resetBattle = false, setupDel
         territoriesState: room.territoriesState,
         activeTurn: room.activeTurn,
         gameSettings: room.gameSettings,
-        questState: room.questState
+        ...(Object.hasOwn(room, "questState") ? { questState: room.questState } : {})
     };
     const setupComplete = !room.gameState?.setup && room.gameState?.activePhase !== "setup";
     const shouldSave = resetBattle || setupComplete;
     if (shouldSave) {
         const saved = await writeDatabaseObject("rooms", "id", room.id, values);
-        if (!saved) return sendError(playerID, "Не удалось сохранить состояние игры.");
+        if (!saved || saved.databaseError) {
+            console.error(`[GAME SETUP] Failed to save new game state for room ${room.id}:`, saved?.databaseError ?? "No room row returned");
+            // Older rooms tables may not yet have a questState column. Keep quest state in memory
+            // when PostgREST rejects only that optional field, then persist core game state.
+            if (Object.hasOwn(values, "questState") && saved?.databaseErrorCode === "PGRST204"
+                && /questState/i.test(saved.databaseError ?? "")) {
+                delete values.questState;
+                const retry = await writeDatabaseObject("rooms", "id", room.id, values);
+                if (!retry || retry.databaseError) {
+                    console.error(`[GAME SETUP] Retry without optional questState failed for room ${room.id}:`, retry?.databaseError ?? "No room row returned");
+                    return sendError(playerID, `Не удалось сохранить состояние игры: ${retry?.databaseError ?? "строка комнаты не найдена в базе"}`);
+                }
+            } else {
+                return sendError(playerID, `Не удалось сохранить состояние игры: ${saved?.databaseError ?? "строка комнаты не найдена в базе"}`);
+            }
+        }
     }
     Object.assign(room, values);
     roomsDB.set(n(room.id), room);
