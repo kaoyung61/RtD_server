@@ -100,6 +100,9 @@ export async function loadServerMemory() {
 
     for (const player of dbPlayers) playersDB.set(player.id, player);
     for (const room of dbRooms) {
+        // The quest deck is dealt after the opening placement. A previous game's required
+        // NOT NULL database value must not be reused while a new game's setup is in progress.
+        if (room.gameState?.activePhase === "setup") room.questState = null;
         roomsDB.set(room.id, room);
         let roomWasUpdated = false;
         room.gameSettings ??= {};
