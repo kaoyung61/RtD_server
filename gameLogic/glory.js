@@ -73,7 +73,9 @@ export async function checkPoliceDefeatAfterAddition(roomInfo, previousCount) {
     if (currentCount <= Number(previousCount)) return null;
     const playerCount = Math.max(1, Math.floor(Number(roomInfo.gameSettings?.initialPlayerCount)
         || new Set((roomInfo.gameSettings?.playerOrder ?? []).map(Number)).size));
-    const limit = (3 * playerCount) - 1;
+    const configuredLimit = Number(roomInfo.gameSettings?.policeDefeatLimit);
+    const limit = roomInfo.gameSettings?.policeDefeatLimitMode === "manual" && Number.isFinite(configuredLimit)
+        ? Math.max(1, Math.floor(configuredLimit)) : (3 * playerCount) - 1;
     if (currentCount < limit || roomInfo.gameState?.gameResult || roomInfo.gameState?.gloryWinner) return null;
     // A Glory threshold reached before this police phase takes precedence; the client
     // will submit the victory claim and the server will validate it.

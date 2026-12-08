@@ -107,12 +107,18 @@ export async function loadServerMemory() {
             delete room.gameSettings.policeDefeatMultiplier;
             roomWasUpdated = true;
         }
-        for (const [setting, value] of Object.entries({ initialBandits: 20, startingMoney: 1000, policeDepartments: 3, policeBandits: 15 })) {
+        for (const [setting, value] of Object.entries({ initialBandits: 20, startingMoney: 1000, policeDepartments: 3, policeBandits: 15,
+            policeRaid: 4, policeDefeatLimit: 8, questHandSize: 3 })) {
             if (!Number.isFinite(Number(room.gameSettings[setting]))) {
                 room.gameSettings[setting] = value;
                 roomWasUpdated = true;
             }
         }
+        room.gameSettings.playerOrderMode ??= "manual";
+        room.gameSettings.startingTerritoryMode ??= "random";
+        room.gameSettings.policeDepartmentsMode ??= "auto";
+        room.gameSettings.policeRaidMode ??= "auto";
+        room.gameSettings.policeDefeatLimitMode ??= "auto";
         if (!(Number(room.gameSettings.gloryToWin) > 0) || Number(room.gameSettings.gloryToWin) === 7) {
             room.gameSettings.gloryToWin = DEFAULT_GLORY_TO_WIN;
             roomWasUpdated = true;
@@ -162,21 +168,28 @@ export function readMemoryValue(memoryMap, searchColumn, searchValue, returnColu
     return null;
 }
 
-export async function updateMemoryValue(memoryMap, id, column, value) {
-    const object = memoryMap.get(id);
+export function updateMemoryValue(memoryMap, id, column, value) {
+    const object = memoryMap.get(Number(id)) ?? memoryMap.get(id);
     if (!object) { console.log(`Memory object '${id}' not found`); return false; }
 
     const tableName = memoryMap === roomsDB ? "rooms" : memoryMap === playersDB ? "players" : "maps";
 
+    if (memoryMap === roomsDB) {
+        object[column] = value;
+        return true;
+    }
+    return persistNonRoomMemoryValue(memoryMap, tableName, id, column, value);
+}
+
+async function persistNonRoomMemoryValue(memoryMap, tableName, id, column, value) {
     let success;
-    try {
-        success = await writeDatabaseValue(tableName, "id", id, column, value);
-    } catch (error) {
+    try { success = await writeDatabaseValue(tableName, "id", id, column, value); }
+    catch (error) {
         console.error(`[DB] Update threw for ${tableName}.${column}, ID '${id}':`, error?.message ?? error);
         return false;
     }
     if (!success) { console.log(`Database update failed: ${tableName}.${column}, ID '${id}'`); return false; }
-
-    object[column] = value;
+    const object = memoryMap.get(Number(id)) ?? memoryMap.get(id);
+    if (object) object[column] = value;
     return true;
 }

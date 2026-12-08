@@ -21,7 +21,6 @@ export function startWebSocket(server) {
         //sendToSocket(socket, { command: "requestToken" });
 
         socket.on("message", message => {
-            console.log("[IN ]", message.toString());
             try {
                 void receiveMessage(socket, JSON.parse(message.toString())).catch(error => {
                     console.error("[REQUEST] ERROR:", error);

@@ -119,10 +119,6 @@ export async function client_requestMove(socket, requestData){
     const activeTurn = structuredClone(roomInfo.activeTurn ?? {});
     activeTurn.moveOccurred = true;
     if (activeTurn.phaseUndoSnapshot?.phase === "hire") delete activeTurn.phaseUndoSnapshot;
-    const persisted = await writeDatabaseObject("rooms", "id", roomInfo.id, {
-        playersState: players, territoriesState: territories, activeTurn
-    });
-    if (!persisted) return sendToPlayer(playerID, { command: "battleError", text: "Не удалось сохранить перемещение. Состояние игры не изменено." });
     roomInfo.playersState = players;
     roomInfo.territoriesState = territories;
     roomInfo.activeTurn = activeTurn;
@@ -167,7 +163,6 @@ export async function client_requestNextPhase(socket, requestData){
     const currentPhase = typeof roomInfo.gameState.activePhase === "string"
         ? roomInfo.gameState.activePhase : gameSettings.phaseOrder[roomInfo.gameState.activePhase];
     if (requestData.expectedPhase && requestData.expectedPhase !== currentPhase) return;
-    if (currentPhase === "police") return;
     if (roomInfo.gameState.pendingPrisonRelease?.length) {
         return sendToPlayer(playerID, { command: "battleError", text: "Сначала выберите территорию для освобождённых из тюрьмы." });
     }
@@ -226,6 +221,8 @@ async function advanceRoomPhaseInternal(roomInfo, expectedCurrentPhase = null) {
         ? Number(gameSettings.playerOrder[roomInfo.gameState.activePlayer - 1]) : Number(roomInfo.gameState.activePlayer);
     const completedPlayer = roomInfo.playersState.find(player => Number(player.id) === completedPlayerID);
     const completedPlayerEliminated = Boolean(completedPlayer?.eliminated);
+    if (phaseName === "police") await resolvePolicePhase(roomInfo);
+    if (roomInfo.gameState?.gameResult || roomInfo.gameState?.gloryWinner) return false;
     if (phaseName === "attack" && roomInfo.questState) {
         await expireRecaptureWindows(roomInfo, completedPlayerID);
     }
@@ -240,10 +237,12 @@ async function advanceRoomPhaseInternal(roomInfo, expectedCurrentPhase = null) {
     let nextPlayerIndex = Math.max(0, playerIndex);
     let roundEnded = false;
     const skipEliminatedTurn = completedPlayerEliminated && phaseName === "police";
-    if (phaseName === "hire" || skipEliminatedTurn) {
+    const turnEnded = phaseName === phaseOrder[phaseOrder.length - 1];
+    const playerTurnEnded = turnEnded || skipEliminatedTurn;
+    if (playerTurnEnded) {
         roomInfo.gameState.completedPlayerTurns = Math.max(0, Number(roomInfo.gameState.completedPlayerTurns) || 0) + 1;
     }
-    if (phaseName === "hire" || skipEliminatedTurn) {
+    if (playerTurnEnded) {
         const orderLength = gameSettings.playerOrder.length;
         const nextAliveOffset = Array.from({ length: orderLength }, (_, offset) => offset + 1).find(offset => {
             const candidateID = Number(gameSettings.playerOrder[(Math.max(0, playerIndex) + offset) % orderLength]);
@@ -255,7 +254,7 @@ async function advanceRoomPhaseInternal(roomInfo, expectedCurrentPhase = null) {
         if (roundEnded) roomInfo.gameState.turnNumber += 1;
         nextPhase = phaseOrder[0];
     }
-    if (phaseName === "hire" && roomInfo.questState) {
+    if (playerTurnEnded && roomInfo.questState) {
         roomInfo.questState.playerTurnSerials ??= {};
         roomInfo.questState.claimedTurns ??= {};
         const nextPlayerID = Number(gameSettings.playerOrder[nextPlayerIndex]);
@@ -265,7 +264,7 @@ async function advanceRoomPhaseInternal(roomInfo, expectedCurrentPhase = null) {
     roomInfo.gameState.activePlayer = nextPlayerIndex + 1;
     roomInfo.gameState.activePhase = phaseOrder.indexOf(nextPhase);
     if (roomInfo.gameState.activePhase < 0) roomInfo.gameState.activePhase = nextPhase;
-    if (roundEnded || skipEliminatedTurn) roomInfo.activeTurn = {
+    if (playerTurnEnded) roomInfo.activeTurn = {
         hire: [], move: [], attack: [], balance: [], moveOccurred: false,
         playerID: gameSettings.playerOrder[nextPlayerIndex],
         stateHire: {}, stateMove: {}, stateAttack: {}, stateBalance: {}
@@ -308,16 +307,6 @@ async function advanceRoomPhaseInternal(roomInfo, expectedCurrentPhase = null) {
         roomInfo.activeTurn.phaseStartSnapshot = makePhaseSnapshot(roomInfo, nextPhase, phasePlayerID);
     }
 
-    const phaseValues = { gameState: roomInfo.gameState, activeTurn: roomInfo.activeTurn,
-        playersState: roomInfo.playersState, territoriesState: roomInfo.territoriesState };
-    if (roomInfo.questState) phaseValues.questState = roomInfo.questState;
-    const phaseStateSaved = await writeDatabaseObject("rooms", "id", roomInfo.id, phaseValues);
-    if (!phaseStateSaved) {
-        console.error(`[GAME] Could not persist phase transition for room ${roomInfo.id}.`);
-        Object.assign(roomInfo, phaseRollback);
-        roomsDB.set(Number(roomInfo.id), roomInfo);
-        return false;
-    }
     let dataToSend = {
         roomID: roomInfo.id,
         activePlayer: typeof roomInfo.gameState.activePlayer === "number"
@@ -344,14 +333,24 @@ async function advanceRoomPhaseInternal(roomInfo, expectedCurrentPhase = null) {
                 roomInfo.gameState.pendingWageLoss = { roomID: Number(roomInfo.id), playerID: Number(dataToSend.activePlayer), remaining: required,
                     moneyAfter: dataToSend.balance.playerMoney };
                 dataToSend.wageLoss = structuredClone(roomInfo.gameState.pendingWageLoss);
-                await updateMemoryValue(roomsDB, roomInfo.id, "gameState", roomInfo.gameState);
             } else player.balance.playerMoney = 0;
         }
 
-        await updateMemoryValue(roomsDB, roomInfo.id, "playersState", roomInfo.playersState);
         
     }
 
+
+    if (playerTurnEnded) {
+        const checkpoint = {
+            gameState: roomInfo.gameState,
+            activeTurn: roomInfo.activeTurn,
+            playersState: roomInfo.playersState,
+            territoriesState: roomInfo.territoriesState,
+            ...(roomInfo.questState ? { questState: roomInfo.questState } : {})
+        };
+        const saved = await writeDatabaseObject("rooms", "id", roomInfo.id, checkpoint);
+        if (!saved) console.error(`[GAME] Could not save completed player turn for room ${roomInfo.id}.`);
+    }
 
     dataToSend.roomDelta = {
         gameState: changedGameState(phaseRollback.gameState, roomInfo.gameState),
@@ -362,17 +361,9 @@ async function advanceRoomPhaseInternal(roomInfo, expectedCurrentPhase = null) {
     };
     sendALL_roomUPD("nextPhase", dataToSend);
     if (prisonReleaseChoices.length) {
-        await updateMemoryValue(roomsDB, roomInfo.id, "playersState", roomInfo.playersState);
-        await updateMemoryValue(roomsDB, roomInfo.id, "territoriesState", roomInfo.territoriesState);
         const chooserID = Number(dataToSend.activePlayer);
         const choices = prisonReleaseChoices.filter(choice => Number(choice.playerID) === chooserID);
         sendToPlayer(chooserID, { command: "policeReleaseChoice", roomID: roomInfo.id, choices });
-        return;
-    }
-    if (dataToSend.activePhase === "police") {
-        await resolvePolicePhase(roomInfo);
-        // Police is an automatic phase; continue directly to hiring after resolving it.
-        await advanceRoomPhaseInternal(roomInfo);
         return;
     }
     //console.log(roomInfo);
@@ -437,8 +428,6 @@ export async function client_undoLastPhase(socket, requestData = {}) {
         territoriesState: structuredClone(snapshot.territoriesState)
     };
     if (Object.hasOwn(snapshot, "questState")) restored.questState = structuredClone(snapshot.questState);
-    const saved = await writeDatabaseObject("rooms", "id", roomID, restored);
-    if (!saved) return reject("Не удалось отменить фазу. Состояние комнаты не изменено.");
     Object.assign(roomInfo, restored);
 
     const activePhase = typeof roomInfo.gameState.activePhase === "number"
@@ -520,9 +509,6 @@ export async function client_choosePrisonRelease(socket, requestData) {
         else batch.generalIds = (batch.generalIds ?? []).filter(id => String(id) !== String(choice.generalId));
         if (!batch.boss && !batch.bandits && !batch.generalIds?.length) player.prisoners = player.prisoners.filter(item => item !== batch);
     }
-    await updateMemoryValue(roomsDB, roomInfo.id, "playersState", roomInfo.playersState);
-    await updateMemoryValue(roomsDB, roomInfo.id, "territoriesState", roomInfo.territoriesState);
-    await updateMemoryValue(roomsDB, roomInfo.id, "gameState", roomInfo.gameState);
     sendALL_roomUPD("prisonRelease", { roomID: roomInfo.id,
         prisonEvents: [{ action: "released", playerID, playerName: player.name,
             bandits: choice.kind === "boss" ? Number(choice.releasedBandits) || 0 : 0,
@@ -541,11 +527,9 @@ export async function client_choosePrisonRelease(socket, requestData) {
         return;
     }
     roomInfo.gameState.pendingPrisonRelease = [];
-    await updateMemoryValue(roomsDB, roomInfo.id, "gameState", roomInfo.gameState);
     const balance = updatePlayerBalance(playerID, roomInfo.id);
     const receivingPlayer = roomInfo.playersState.find(item => Number(item.id) === playerID);
     receivingPlayer.balance = balance;
-    await updateMemoryValue(roomsDB, roomInfo.id, "playersState", roomInfo.playersState);
     sendALL_roomUPD("nextPhase", { roomID: roomInfo.id, activePlayer: playerID, activePhase: "balance",
         policeLevel: roomInfo.gameState.policeLevel, balance,
         roomDelta: { gameState: { changes: {}, unset: ["pendingPrisonRelease"] }, players: [], territories: [], activeTurn: publicActiveTurn(roomInfo.activeTurn) } });
@@ -663,12 +647,6 @@ export async function client_chooseWageLoss(socket, requestData = {}) {
         player.balance.playerMoneyNextMove = updated.playerMoneyNextMove;
         delete roomInfo.gameState.pendingWageLoss;
     }
-    const territoriesSaved = await updateMemoryValue(roomsDB, roomInfo.id, "territoriesState", roomInfo.territoriesState);
-    const playersSaved = await updateMemoryValue(roomsDB, roomInfo.id, "playersState", roomInfo.playersState);
-    const stateSaved = await updateMemoryValue(roomsDB, roomInfo.id, "gameState", roomInfo.gameState);
-    if (!territoriesSaved || !playersSaved || !stateSaved) {
-        return sendToPlayer(playerID, { command: "battleError", text: "Не удалось сохранить выбор потерь." });
-    }
     sendALL_roomUPD("wageLoss", { roomID: roomInfo.id, playerID, territoryID: territory.id, removed,
         remaining: pending.remaining, complete,
         territory: { id: territory.id, owner: territory.owner, bandits: territory.bandits, activeBandits: territory.activeBandits },
@@ -774,12 +752,6 @@ export async function client_requestHire(socket, requestData){
 
 
      //update roomInfo in RAM
-    const territorySaved = await updateMemoryValue(roomsDB, roomInfo.id, "territoriesState", roomInfo.territoriesState);
-    const playersSaved = await updateMemoryValue(roomsDB, roomInfo.id, "playersState", roomInfo.playersState);
-    const turnSaved = await updateMemoryValue(roomsDB, roomInfo.id, "activeTurn", roomInfo.activeTurn);
-    if (!territorySaved || !playersSaved || !turnSaved) {
-        return sendToPlayer(playerID, { command: "battleError", text: "Не удалось сохранить найм. Попробуйте ещё раз." });
-    }
 
     const updatedPlayer = roomInfo.playersState.find(pl => Number(pl.id) === Number(playerID));
     sendALL_roomUPD("hire", {

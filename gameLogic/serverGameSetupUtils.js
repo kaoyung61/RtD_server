@@ -9,6 +9,9 @@ export function mapForRoom(room) {
 
 export function setupTargetsForRoom(room, playerID) {
     const stage = room.gameState.setup.stage;
+    if (stage === "territories") return room.territoriesState
+        .filter(territory => n(territory.owner) === 0)
+        .map(territory => n(territory.id)).sort((a, b) => a - b);
     if (stage === "generals" || stage === "bosses") {
         return room.territoriesState.filter(territory => n(territory.owner) === n(playerID))
             .map(territory => n(territory.id));

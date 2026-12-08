@@ -1,7 +1,7 @@
 import { getPlayerId, sendToPlayer } from "../serverNetwork.js";
 import { roomsDB, activeBattles } from "../serverMemory.js";
 import { writeDatabaseObject } from "../serverDatabase.js";
-import { sendALL_roomUPD, publicActiveTurn } from "./serverLoginRequest.js";
+import { sendALL_roomUPD, publicActiveTurn, publicNextGameConfig } from "./serverLoginRequest.js";
 import { mapForRoom, setupTargetsForRoom } from "./serverGameSetupUtils.js";
 import { calculatePlayerBalance } from "./serverGameLogic.js";
 import { resetQuestDeck, sendStateQuestEvidence } from "./serverQuests.js";
@@ -52,6 +52,9 @@ function publicRoomState(room) {
         roomID: room.id,
         roomName: room.name,
         roomMap: room.map,
+        maxPlayers: Number(room.maxPlayers) || 4,
+        hasPassword: Boolean(room.passwordHash),
+        nextGameConfig: publicNextGameConfig(settings.nextGameConfig),
         adminPlayerID: room.adminPlayerID ?? null,
         gameState,
         gameSettings: settings,
@@ -64,6 +67,10 @@ function publicRoomState(room) {
 
 async function persistAndBroadcast(room, playerID, resetBattle = false, setupDelta = null) {
     const values = {
+        name: room.name,
+        map: room.map,
+        maxPlayers: room.maxPlayers,
+        passwordHash: room.passwordHash ?? null,
         gameState: room.gameState,
         playersState: room.playersState,
         territoriesState: room.territoriesState,
@@ -71,14 +78,18 @@ async function persistAndBroadcast(room, playerID, resetBattle = false, setupDel
         gameSettings: room.gameSettings,
         questState: room.questState
     };
-    const saved = await writeDatabaseObject("rooms", "id", room.id, values);
-    if (!saved) return sendError(playerID, "Не удалось сохранить состояние игры.");
+    const setupComplete = !room.gameState?.setup && room.gameState?.activePhase !== "setup";
+    const shouldSave = resetBattle || setupComplete;
+    if (shouldSave) {
+        const saved = await writeDatabaseObject("rooms", "id", room.id, values);
+        if (!saved) return sendError(playerID, "Не удалось сохранить состояние игры.");
+    }
     Object.assign(room, values);
     roomsDB.set(n(room.id), room);
     if (resetBattle) activeBattles.delete(n(room.id));
     if (setupDelta) await sendALL_roomUPD("initialSetup", setupDelta);
     else await sendALL_roomUPD("initialSetup", { roomID: room.id, roomState: publicRoomState(room) });
-    if (resetBattle) {
+    if (setupComplete) {
         for (const playerID of Object.keys(room.questState?.hands ?? {})) {
             const { sendPlayerQuestHand } = await import("./serverQuests.js");
             sendPlayerQuestHand(playerID, room.id);
@@ -120,23 +131,62 @@ async function startNewGame(socket, requestData = {}) {
     if (!(currentRoom.playersState ?? []).some(player => n(player.id) === playerID)) return sendError(playerID, "Вы не состоите в этой комнате.");
     const room = structuredClone(currentRoom);
 
+    if (room.gameSettings?.nextGameConfig) {
+        const pending = room.gameSettings.nextGameConfig;
+        room.name = pending.name;
+        room.map = pending.map;
+        room.maxPlayers = pending.maxPlayers;
+        room.passwordHash = pending.passwordHash ?? null;
+        room.gameSettings = structuredClone(pending.gameSettings);
+    }
+
     const settings = room.gameSettings ?? {};
-    for (const [key, fallback] of Object.entries({ initialBandits: 20, startingMoney: 1000, policeDepartments: 3, policeBandits: 15 })) {
+    for (const [key, fallback] of Object.entries({ initialBandits: 20, startingMoney: 1000, policeDepartments: 3, policeBandits: 15,
+        policeRaid: 4, policeDefeatLimit: 8, gloryToWin: 10, questHandSize: 3 })) {
         if (settings[key] == null || !Number.isFinite(Number(settings[key]))) settings[key] = fallback;
     }
-    const playerOrder = (settings.playerOrder ?? []).map(n);
+    settings.playerOrderMode ??= "manual";
+    settings.startingTerritoryMode ??= "random";
+    settings.policeDepartmentsMode ??= "auto";
+    settings.policeRaidMode ??= "auto";
+    settings.policeDefeatLimitMode ??= "auto";
+    settings.phaseOrder ??= ["balance", "move", "attack", "police", "hire"];
+    settings.prices = { banditsPrice: -20, generalsPrice: -40, monopolyPrice: 100, territoriesPrice: 50,
+        ...(settings.prices ?? {}) };
+    for (const [key, fallback] of Object.entries({ banditsPrice: -20, generalsPrice: -40, monopolyPrice: 100, territoriesPrice: 50 })) {
+        if (!Number.isFinite(Number(settings.prices[key]))) settings.prices[key] = fallback;
+    }
+    const allowedPhases = ["balance", "move", "attack", "police", "hire"];
+    if (!Array.isArray(settings.phaseOrder) || settings.phaseOrder.length !== allowedPhases.length
+        || new Set(settings.phaseOrder).size !== allowedPhases.length
+        || allowedPhases.some(phase => !settings.phaseOrder.includes(phase))) {
+        return sendError(playerID, "Проверьте порядок фаз: каждая фаза должна встречаться ровно один раз.");
+    }
+    const originalPlayerOrder = (settings.playerOrder ?? []).map(n);
+    const playerOrder = settings.playerOrderMode === "random" ? shuffle(originalPlayerOrder) : originalPlayerOrder;
     const playersByID = new Map((room.playersState ?? []).map(player => [n(player.id), player]));
-    if (playerOrder.length < 2 || new Set(playerOrder).size !== playerOrder.length
-        || playerOrder.some(id => !playersByID.has(id))) {
+    if (playerOrder.length < 2 || playerOrder.length !== playersByID.size || new Set(playerOrder).size !== playerOrder.length
+        || playerOrder.some(id => !playersByID.has(id)) || [...playersByID.keys()].some(id => !playerOrder.includes(id))) {
         return sendError(playerID, "Для начала игры проверьте очередь игроков в настройках комнаты.");
     }
+    settings.playerOrder = playerOrder;
     settings.initialPlayerCount = playerOrder.length;
-    settings.policeRaid = (2 * settings.initialPlayerCount) - 1;
-    settings.policeDepartments = settings.initialPlayerCount;
+    if (settings.policeRaidMode === "auto") settings.policeRaid = (2 * settings.initialPlayerCount) - 1;
+    if (settings.policeDepartmentsMode === "auto") settings.policeDepartments = settings.initialPlayerCount;
+    if (settings.policeDefeatLimitMode === "auto") settings.policeDefeatLimit = (3 * settings.initialPlayerCount) - 1;
 
     const map = mapForRoom(room);
     const mapTerritories = (map?.territories ?? []).filter(territory => n(territory.id) > 0);
     if (!map || !mapTerritories.length) return sendError(playerID, "Не найдены территории выбранной карты.");
+    const questDefinitions = Array.isArray(map.quests) ? map.quests : [];
+    if (!questDefinitions.length || questDefinitions.some(quest => !Number.isInteger(n(quest.quantity))
+        || n(quest.quantity) < 1 || !quest.condition || !quest.phase)) {
+        return sendError(playerID, "Проверьте колоду квестов выбранной карты: найдены пустые или некорректные карточки.");
+    }
+    const questCardCount = questDefinitions.reduce((total, quest) => total + n(quest.quantity), 0);
+    if (questCardCount < playerOrder.length * Math.max(1, Math.floor(n(settings.questHandSize) || 3))) {
+        return sendError(playerID, "В колоде карты недостаточно квестов для выбранного размера стартовой руки.");
+    }
     const byRegion = new Map();
     for (const territory of mapTerritories) {
         const region = n(territory.region);
@@ -158,10 +208,15 @@ async function startNewGame(socket, requestData = {}) {
     const policeBandits = Math.floor(n(settings.policeBandits));
     const departmentCount = Math.floor(n(settings.policeDepartments));
     const startingMoney = n(settings.startingMoney);
+    const policeRaid = Math.floor(n(settings.policeRaid));
+    const policeDefeatLimit = Math.floor(n(settings.policeDefeatLimit));
+    const questHandSize = Math.floor(n(settings.questHandSize));
     if (!Number.isFinite(initialBandits) || !Number.isFinite(policeBandits) || !Number.isFinite(departmentCount)
         || initialBandits < 1 || policeBandits < 1 || departmentCount < 0 || startingMoney < 0
-        || !Number.isFinite(startingMoney)) {
-        return sendError(playerID, "Проверьте настройки стартовых бандитов, денег и полицейских департаментов.");
+        || !Number.isFinite(startingMoney) || !Number.isFinite(policeRaid) || policeRaid < 1
+        || !Number.isFinite(policeDefeatLimit) || policeDefeatLimit < 1
+        || !Number.isFinite(questHandSize) || questHandSize < 1 || questHandSize > 10) {
+        return sendError(playerID, "Проверьте стартовые ресурсы, параметры полиции и размер стартовой руки квестов.");
     }
     if (departmentCount + playerOrder.length > mapTerritories.length) {
         return sendError(playerID, "На карте недостаточно территорий для полицейских департаментов и стартовых позиций игроков.");
@@ -187,7 +242,7 @@ async function startNewGame(socket, requestData = {}) {
     }
 
     const rolls = [];
-    for (const id of playerOrder) {
+    if (settings.startingTerritoryMode !== "playerChoice") for (const id of playerOrder) {
         const placement = drawFreeTerritory(byRegion, used);
         if (!placement) return sendError(playerID, "Не хватает свободных территорий для стартовых позиций игроков.");
         const territory = territoryByID.get(placement.territoryID);
@@ -213,10 +268,11 @@ async function startNewGame(socket, requestData = {}) {
 
     const remainingBandits = Object.fromEntries(playerOrder.map(id => [id, initialBandits - 1]));
     const firstBanditPlayer = playerOrder.find(id => remainingBandits[id] > 0);
+    const chooseStartingTerritories = settings.startingTerritoryMode === "playerChoice";
     const setup = {
-        stage: firstBanditPlayer ? "bandits" : "generals",
-        activePlayer: firstBanditPlayer ?? playerOrder[0],
-        playerIndex: firstBanditPlayer ? playerOrder.indexOf(firstBanditPlayer) : 0,
+        stage: chooseStartingTerritories ? "territories" : firstBanditPlayer ? "bandits" : "generals",
+        activePlayer: chooseStartingTerritories ? playerOrder[0] : firstBanditPlayer ?? playerOrder[0],
+        playerIndex: chooseStartingTerritories ? 0 : firstBanditPlayer ? playerOrder.indexOf(firstBanditPlayer) : 0,
         initialBandits,
         remainingBandits,
         departmentRolls,
@@ -227,8 +283,7 @@ async function startNewGame(socket, requestData = {}) {
     room.playersState = playersState;
     room.gameState = { turnNumber: 1, activePhase: "setup", activePlayer: setup.playerIndex + 1, policeLevel: 0, setup };
     room.activeTurn = { hire: [], move: [], attack: [], balance: [], attackOccurred: false, policeEscalationAttackCount: 0, policeAttackOccurred: false };
-    try { await resetQuestDeck(room); }
-    catch (error) { return sendError(playerID, error?.message || "Не удалось создать колоду квестов."); }
+    room.questState = null;
     return persistAndBroadcast(room, playerID, true);
 }
 
@@ -254,7 +309,21 @@ async function setupPlacement(socket, requestData = {}) {
     if (!targets.includes(targetID)) return sendError(playerID, "Выберите одну из подсвеченных территорий.");
     const territory = room.territoriesState.find(item => n(item.id) === targetID);
     let startingBalance = null;
-    if (setup.stage === "bandits") {
+    if (setup.stage === "territories") {
+        territory.owner = playerID;
+        territory.bandits = 1;
+        territory.activeBandits = 1;
+        setup.playerIndex += 1;
+        if (setup.playerIndex >= room.gameSettings.playerOrder.length) {
+            const nextBanditPlayer = room.gameSettings.playerOrder.find(id => setup.remainingBandits[n(id)] > 0);
+            setup.stage = nextBanditPlayer ? "bandits" : "generals";
+            setup.playerIndex = nextBanditPlayer
+                ? room.gameSettings.playerOrder.findIndex(id => n(id) === n(nextBanditPlayer)) : 0;
+            setup.activePlayer = n(nextBanditPlayer ?? room.gameSettings.playerOrder[0]);
+        } else {
+            setup.activePlayer = n(room.gameSettings.playerOrder[setup.playerIndex]);
+        }
+    } else if (setup.stage === "bandits") {
         territory.owner = playerID;
         territory.bandits = (n(territory.bandits) || 0) + 1;
         territory.activeBandits = territory.bandits;
@@ -294,12 +363,10 @@ async function setupPlacement(socket, requestData = {}) {
             room.gameState.activePlayer = 1;
             room.gameState.activePhase = 0;
             const firstPlayerID = n(room.gameSettings.playerOrder[0]);
-            if (room.questState) {
-                room.questState.playerTurnSerials ??= {};
-                room.questState.playerTurnSerials[String(firstPlayerID)] = 1;
-            }
-            startingBalance = calculatePlayerBalance(room, firstPlayerID);
-            room.playersState.find(item => n(item.id) === firstPlayerID).balance = startingBalance;
+            const firstPlayer = room.playersState.find(item => n(item.id) === firstPlayerID);
+            startingBalance = room.gameSettings.phaseOrder[0] === "balance"
+                ? calculatePlayerBalance(room, firstPlayerID) : structuredClone(firstPlayer.balance);
+            firstPlayer.balance = startingBalance;
         } else {
             setup.activePlayer = n(room.gameSettings.playerOrder[setup.playerIndex]);
             room.gameState.activePlayer = setup.playerIndex + 1;
@@ -334,6 +401,12 @@ async function setupPlacement(socket, requestData = {}) {
         players: updatedPlayers.map(item => ({ id: item.id, generals: item.generals, boss: item.boss, balance: item.balance })),
         territory: { id: territory.id, owner: territory.owner, bandits: territory.bandits, activeBandits: territory.activeBandits }
     };
+    if (startingBalance) {
+        try { await resetQuestDeck(room); }
+        catch (error) { return sendError(playerID, error?.message || "Не удалось создать колоду квестов."); }
+        const firstPlayerID = n(room.gameSettings.playerOrder[0]);
+        room.questState.playerTurnSerials[String(firstPlayerID)] = 1;
+    }
     const saved = await persistAndBroadcast(room, playerID, false, setupDelta);
     if (!saved) return;
     if (startingBalance) {
@@ -341,7 +414,7 @@ async function setupPlacement(socket, requestData = {}) {
         await sendALL_roomUPD("nextPhase", {
             roomID: room.id,
             activePlayer: n(room.gameSettings.playerOrder[0]),
-            activePhase: "balance",
+            activePhase: room.gameSettings.phaseOrder[0],
             policeLevel: room.gameState.policeLevel,
             balance: startingBalance,
             roomDelta: { gameState: { changes: {}, unset: [] }, players: [], territories: [], activeTurn: publicActiveTurn(room.activeTurn) }

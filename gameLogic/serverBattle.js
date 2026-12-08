@@ -204,14 +204,6 @@ function saveRoomState(roomInfo, territoriesState, playersState) {
 }
 
 async function persistAndBroadcast(roomInfo, battle, event, territoriesState, playersState) {
-    const territoriesSaved = await updateMemoryValue(roomsDB, roomInfo.id, "territoriesState", territoriesState);
-    const playersSaved = await updateMemoryValue(roomsDB, roomInfo.id, "playersState", playersState);
-    const gameStateSaved = !battle.gloryAwards?.length
-        || await updateMemoryValue(roomsDB, roomInfo.id, "gameState", roomInfo.gameState);
-    if (!territoriesSaved || !playersSaved || !gameStateSaved) {
-        sendError(battle.attackerID, "battleSaveFailed", "Не удалось сохранить результат боя.");
-        return false;
-    }
     saveRoomState(roomInfo, territoriesState, playersState);
     await broadcastBattle(roomInfo, battle, event);
     return true;

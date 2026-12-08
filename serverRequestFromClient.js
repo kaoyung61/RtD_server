@@ -7,7 +7,7 @@ import {    client_loginOnServer,
             client_requestLobby,
             client_connectRoom,
             
-            client_requestRoomState, client_requestQuestHand,
+            client_requestRoomState, client_requestQuestHand, client_updateRoomSettings,
 
             client_requestMapData,
             client_searchRooms, client_createRoom, client_joinRoom, client_requestMapsList,
@@ -63,6 +63,9 @@ export async function clientRequest(socket, request) {
 
         case "createRoom":
             return client_createRoom(socket, request.data);
+
+        case "updateRoomSettings":
+            return client_updateRoomSettings(socket, request.data);
 
         case "requestMapsList":
             return client_requestMapsList(socket);

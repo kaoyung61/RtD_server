@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { roomsDB, mapsDB, withRoomStateLock } from "../serverMemory.js";
-import { writeDatabaseObject } from "../serverDatabase.js";
 import { getPlayerId, sendToPlayer } from "../serverNetwork.js";
 import { sendALL_roomUPD } from "./serverLoginRequest.js";
 import { awardGlory } from "./glory.js";
@@ -46,8 +45,9 @@ export function createQuestState(room, map) {
     shuffle(drawPile);
     for (const card of drawPile) card.issuedAfterSeq = 0;
     const players = (room.gameSettings?.playerOrder ?? []).map(num);
-    if (drawPile.length < players.length * 3) throw new Error("В колоде недостаточно карточек для раздачи.");
-    const hands = Object.fromEntries(players.map(id => [id, drawPile.splice(0, 3)]));
+    const handSize = Math.max(1, Math.floor(num(room.gameSettings?.questHandSize) || 3));
+    if (drawPile.length < players.length * handSize) throw new Error("В колоде недостаточно карточек для раздачи.");
+    const hands = Object.fromEntries(players.map(id => [String(id), drawPile.splice(0, handSize)]));
     const playerTurnSerials = Object.fromEntries(players.map(id => [String(id), 0]));
     return { schemaVersion: 1, deckId: randomUUID(), drawPile, hands, events: [], recaptureWindows: [], playerTurnSerials, claimedTurns: {} };
 }
@@ -67,6 +67,7 @@ function ensureQuestTurnTracking(state, room) {
 
 export function sendPlayerQuestHand(playerID, roomID) {
     const room = roomsDB.get(num(roomID));
+    if (room?.gameState?.setup && room.gameState.setup.stage !== "complete") return;
     const hand = room?.questState?.hands?.[String(num(playerID))];
     if (hand) {
         ensureQuestTurnTracking(room.questState, room);
@@ -101,11 +102,6 @@ export async function sendQuestEvidence(room, event) {
     return withQuestRoomLock(room.id, async () => {
         const record = recordQuestEvent(room, event);
         if (!record) return;
-        const saved = await writeDatabaseObject("rooms", "id", room.id, { questState: room.questState });
-        if (!saved) {
-            console.error(`[QUEST] Could not persist evidence ${record.eventId} for room ${room.id}.`);
-            return;
-        }
         sendToPlayer(num(record.playerID), { command: "questEvidence", roomID: num(room.id), event: clone(record) });
     });
 }
@@ -117,11 +113,6 @@ export async function sendStateQuestEvidence(room, completedPhase) {
             const playerID = num(player.id);
             return recordQuestEvent(room, { phase: "state", completedPhase, playerID, ...stateFacts(room, playerID) });
         }).filter(Boolean);
-        const saved = await writeDatabaseObject("rooms", "id", room.id, { questState: room.questState });
-        if (!saved) {
-            console.error(`[QUEST] Could not persist state evidence for room ${room.id}.`);
-            return;
-        }
         for (const event of evidence) {
             sendToPlayer(num(event.playerID), { command: "questEvidence", roomID: num(room.id), event: clone(event) });
         }
@@ -139,8 +130,6 @@ export async function noteTerritoryCapture(room, territoryID, previousOwner, new
             state.recaptureWindows = state.recaptureWindows.filter(item => !(num(item.territoryID) === num(territoryID) && num(item.playerID) === num(previousOwner)));
             state.recaptureWindows.push({ territoryID: num(territoryID), playerID: num(previousOwner) });
         }
-        const saved = await writeDatabaseObject("rooms", "id", room.id, { questState: state });
-        if (!saved) console.error(`[QUEST] Could not persist recapture window for room ${room.id}.`);
     });
 }
 
@@ -148,8 +137,6 @@ export async function expireRecaptureWindows(room, playerID) {
     return withQuestRoomLock(room.id, async () => {
         if (room?.questState?.recaptureWindows) {
             room.questState.recaptureWindows = room.questState.recaptureWindows.filter(item => num(item.playerID) !== num(playerID));
-            const saved = await writeDatabaseObject("rooms", "id", room.id, { questState: room.questState });
-            if (!saved) console.error(`[QUEST] Could not expire recapture window for room ${room.id}.`);
         }
     });
 }
@@ -266,8 +253,6 @@ export async function client_claimQuest(socket, request) {
             hand.push(replacement);
         }
         const award = awardGlory(room, playerID, 1, `quest:${completed.questId}`);
-        const saved = await writeDatabaseObject("rooms", "id", room.id, { questState: state, playersState: room.playersState, gameState: room.gameState });
-        if (!saved) return sendResult(false, { turnSerial, text: "Не удалось сохранить выполнение квеста." });
         Object.assign(current, { questState: state, playersState: room.playersState, gameState: room.gameState });
         sendResult(true, { turnSerial, questId: completed.questId, award, cards: clone(hand), winner: room.gameState.gloryWinner ?? null });
         try {

@@ -159,6 +159,12 @@ function roomSummary(room) {
     };
 }
 
+export function publicNextGameConfig(config) {
+    if (!config) return null;
+    return { name: config.name, map: config.map, maxPlayers: Number(config.maxPlayers) || 4,
+        hasPassword: Boolean(config.passwordHash), gameSettings: config.gameSettings };
+}
+
 function makeRoomPlayer(player, existingPlayers = []) {
     const usedColors = new Set(existingPlayers.map(item => item.color));
     return {
@@ -219,8 +225,10 @@ export async function client_createRoom(socket, data = {}) {
     const gameSettings = {
         prices: { banditsPrice: -20, generalsPrice: -40, monopolyPrice: 100, territoriesPrice: 50 },
         phaseOrder: ["balance", "move", "attack", "police", "hire"],
-        policeRaid: 4, playerOrder: [playerID], initialBandits: 20, startingMoney: 1000,
-        policeDepartments: 3, policeBandits: 15, gloryToWin: 10
+        policeRaid: 4, policeRaidMode: "auto", playerOrder: [playerID], playerOrderMode: "manual",
+        initialBandits: 20, startingMoney: 1000, startingTerritoryMode: "random",
+        policeDepartments: 3, policeDepartmentsMode: "auto", policeBandits: 15,
+        policeDefeatLimit: 8, policeDefeatLimitMode: "auto", gloryToWin: 10, questHandSize: 3
     };
     const newRoom = await insertDatabaseObject("rooms", {
         name, map: map.name, maxPlayers,
@@ -241,6 +249,108 @@ export async function client_createRoom(socket, data = {}) {
     player.rooms = playerRooms;
     roomsDB.set(Number(newRoom.id), newRoom);
     sendToSocket(socket, { command: "RoomConnection", room: roomSummary(newRoom), playerID });
+}
+
+const CONFIGURABLE_PHASES = ["balance", "move", "attack", "police", "hire"];
+const ROOM_SETTING_LIMITS = {
+    initialBandits: [1, 500], startingMoney: [0, 100000000], policeBandits: [1, 500],
+    policeDepartments: [0, 200], policeRaid: [1, 1000], policeDefeatLimit: [1, 1000],
+    gloryToWin: [1, 1000], questHandSize: [1, 10]
+};
+const ROOM_SETTING_LABELS = {
+    initialBandits: "стартовые бандиты", startingMoney: "стартовые деньги", policeBandits: "бандиты полиции",
+    policeDepartments: "число полицейских департаментов", policeRaid: "порог полицейского рейда",
+    policeDefeatLimit: "порог поражения от полиции", gloryToWin: "порог славы для победы", questHandSize: "размер руки квестов"
+};
+
+function normalizedRoomSettings(input, existing, players) {
+    const settings = { ...existing };
+    const phaseOrder = input.phaseOrder;
+    if (!Array.isArray(phaseOrder) || phaseOrder.length !== CONFIGURABLE_PHASES.length
+        || new Set(phaseOrder).size !== CONFIGURABLE_PHASES.length
+        || CONFIGURABLE_PHASES.some(phase => !phaseOrder.includes(phase))) {
+        throw new Error("Укажите каждую фазу ровно один раз.");
+    }
+    const playerOrder = (input.playerOrder ?? []).map(Number);
+    const playerIDs = players.map(player => Number(player.id));
+    if (playerOrder.length !== playerIDs.length || new Set(playerOrder).size !== playerIDs.length
+        || playerIDs.some(id => !playerOrder.includes(id))) {
+        throw new Error("Порядок игроков должен содержать всех игроков комнаты ровно один раз.");
+    }
+    settings.phaseOrder = [...phaseOrder];
+    settings.playerOrder = [...playerOrder];
+    settings.playerOrderMode = input.playerOrderMode === "random" ? "random" : "manual";
+    settings.startingTerritoryMode = input.startingTerritoryMode === "playerChoice" ? "playerChoice" : "random";
+    for (const [key, [min, max]] of Object.entries(ROOM_SETTING_LIMITS)) {
+        const value = Number(input[key]);
+        if (!Number.isInteger(value) || value < min || value > max) {
+            throw new Error(`Проверьте значение настройки «${ROOM_SETTING_LABELS[key]}» (${min}–${max}).`);
+        }
+        settings[key] = value;
+    }
+    for (const [key, autoKey] of [["policeDepartments", "policeDepartmentsMode"], ["policeRaid", "policeRaidMode"], ["policeDefeatLimit", "policeDefeatLimitMode"]]) {
+        settings[autoKey] = input[autoKey] === "manual" ? "manual" : "auto";
+    }
+    const prices = input.prices ?? {};
+    const priceKeys = ["banditsPrice", "generalsPrice", "monopolyPrice", "territoriesPrice"];
+    settings.prices = {};
+    for (const key of priceKeys) {
+        const value = Number(prices[key]);
+        if (!Number.isInteger(value) || Math.abs(value) > 1000000) throw new Error("Проверьте настройки доходов и расходов.");
+        settings.prices[key] = value;
+    }
+    return settings;
+}
+
+export async function client_updateRoomSettings(socket, data = {}) {
+    const playerID = Number(getPlayerId(socket));
+    const roomID = Number(data.roomID);
+    const room = roomsDB.get(roomID);
+    if (!room || Number(room.adminPlayerID) !== playerID) return sendRoomActionError(socket, "Настройки комнаты может менять только её администратор.");
+    if (!(room.playersState ?? []).some(player => Number(player.id) === playerID)) return sendRoomActionError(socket, "Вы не состоите в этой комнате.");
+    if (roomMembershipLocks.has(roomID)) return sendRoomActionError(socket, "Комната сейчас обновляется. Повторите попытку через секунду.");
+    roomMembershipLocks.add(roomID);
+    try {
+    const isLobby = room.gameState?.activePhase === "lobby";
+    const name = typeof data.name === "string" ? data.name.trim() : "";
+    const maxPlayers = Number(data.maxPlayers);
+    const map = [...mapsDB.values()].find(item => String(item.id) === String(data.mapID));
+    if (name.length < 3 || name.length > 40) return sendRoomActionError(socket, "Название комнаты должно содержать от 3 до 40 символов.");
+    if (!Number.isInteger(maxPlayers) || maxPlayers < 2 || maxPlayers > 8 || maxPlayers < (room.playersState?.length ?? 0)) {
+        return sendRoomActionError(socket, "Вместимость должна быть от 2 до 8 игроков и не меньше текущего числа игроков.");
+    }
+    if (!map) return sendRoomActionError(socket, "Выберите существующую карту.");
+    const newPassword = typeof data.newPassword === "string" ? data.newPassword : "";
+    if (newPassword.length > 128) return sendRoomActionError(socket, "Пароль комнаты не может быть длиннее 128 символов.");
+    let gameSettings;
+    try { gameSettings = normalizedRoomSettings(data.gameSettings ?? {},
+        room.gameSettings?.nextGameConfig?.gameSettings ?? room.gameSettings ?? {}, room.playersState ?? []); }
+    catch (error) { return sendRoomActionError(socket, error.message || "Проверьте настройки игры."); }
+    delete gameSettings.nextGameConfig;
+
+    const stagedConfig = room.gameSettings?.nextGameConfig;
+    const passwordBase = isLobby ? room.passwordHash : stagedConfig?.passwordHash ?? room.passwordHash;
+    const nextPasswordHash = data.removePassword ? null : newPassword ? hashPassword(newPassword) : passwordBase ?? null;
+    const config = { name, map: map.name, maxPlayers, passwordHash: nextPasswordHash, gameSettings };
+    const previous = isLobby ? room : stagedConfig ?? room;
+    const configChanged = previous.name !== name || previous.map !== map.name || Number(previous.maxPlayers) !== maxPlayers
+        || JSON.stringify(previous.gameSettings ?? {}) !== JSON.stringify(gameSettings);
+    const passwordChanged = Boolean(data.removePassword && passwordBase) || Boolean(newPassword);
+    const patch = isLobby ? config : { gameSettings: { ...(room.gameSettings ?? {}), nextGameConfig: config } };
+    if (configChanged || passwordChanged) {
+        const saved = await writeDatabaseObject("rooms", "id", roomID, patch);
+        if (!saved) return sendRoomActionError(socket, "Не удалось сохранить настройки комнаты.");
+    }
+    Object.assign(room, patch);
+    const summary = roomSummary(room);
+    for (const member of room.playersState ?? []) {
+        sendToPlayer(Number(member.id), { command: "roomSettingsUpdated", room: summary,
+            gameSettings: room.gameSettings, nextGameConfig: publicNextGameConfig(room.gameSettings?.nextGameConfig),
+            playersState: room.playersState });
+    }
+    } finally {
+        roomMembershipLocks.delete(roomID);
+    }
 }
 
 export async function client_joinRoom(socket, data = {}) {
@@ -292,6 +402,11 @@ export async function client_joinRoom(socket, data = {}) {
         room.gameSettings = nextSettings;
         if (acceptedInvite) room.gameState = nextGameState;
         player.rooms = playerRooms;
+        for (const member of nextPlayers) {
+            if (Number(member.id) === playerID) continue;
+            sendToPlayer(Number(member.id), { command: "roomSettingsUpdated", room: roomSummary(room),
+                gameSettings: nextSettings, playersState: nextPlayers, membersChanged: true });
+        }
         sendToSocket(socket, { command: "RoomConnection", room: roomSummary(room), playerID });
     } finally {
         roomMembershipLocks.delete(roomID);
@@ -448,8 +563,11 @@ export async function sendRoomState(playerID, RoomID) {
         roomID: roomID,
         roomName: roomName,
         roomMap: roomMap,
+        maxPlayers: Number(readMemoryValue(roomsDB, "id", roomID, "maxPlayers")) || 4,
+        hasPassword: Boolean(readMemoryValue(roomsDB, "id", roomID, "passwordHash")),
         gameState: gameState,
         gameSettings: gameSettings,
+        nextGameConfig: publicNextGameConfig(gameSettings.nextGameConfig),
         playersState: playersState,
         territoriesState: territoriesState,
         adminPlayerID: readMemoryValue(roomsDB, "id", roomID, "adminPlayerID"),

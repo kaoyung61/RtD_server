@@ -1,4 +1,4 @@
-import { mapsDB, roomsDB, updateMemoryValue } from "../serverMemory.js";
+import { mapsDB, roomsDB } from "../serverMemory.js";
 import { sendALL_roomUPD } from "./serverLoginRequest.js";
 import { checkPoliceDefeatAfterAddition, policeFacilityCount } from "./glory.js";
 import { logRoom } from "../roomLogger.js";
@@ -267,12 +267,7 @@ export async function resolvePolicePhase(roomInfo) {
             }
         }
     }
-    const saved = {
-        activeTurn: await updateMemoryValue(roomsDB, roomInfo.id, "activeTurn", roomInfo.activeTurn),
-        gameState: await updateMemoryValue(roomsDB, roomInfo.id, "gameState", roomInfo.gameState),
-        territories: await updateMemoryValue(roomsDB, roomInfo.id, "territoriesState", territories),
-        players: await updateMemoryValue(roomsDB, roomInfo.id, "playersState", roomInfo.playersState)
-    };
+    const saved = { memory: true, scheduled: true };
     try {
         await checkPoliceDefeatAfterAddition(roomInfo, policeCountBefore);
     } catch (error) {
