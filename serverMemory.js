@@ -43,7 +43,7 @@ export function publicBattleState(battle) {
     if (!battle) return null;
     const { id, roomID, attackerID, defenderID, fromTerrID, toTerrID, status, winner, isDoubleAttack,
         nextAttackerRollerID, attacker, defender,
-        defenderCanRetreat, retreatOptions, retreatingSide, pendingBossRetreat, gloryAwards, glorySharePending,
+        policeDefender, defenderCanRetreat, retreatOptions, retreatingSide, pendingBossRetreat, gloryAwards, glorySharePending,
         pendingRetreatRequest, pendingBackshot, backshotResult,
         rollReadyPlayers, rounds } = battle;
     const summarizeLosses = side => {
@@ -82,7 +82,7 @@ export function publicBattleState(battle) {
     return {
         id, roomID, attackerID, defenderID, fromTerrID, toTerrID, status, winner, isDoubleAttack,
         nextAttackerRollerID, attacker, defender,
-        defenderCanRetreat, retreatOptions, retreatingSide, pendingBossRetreat, gloryAwards, glorySharePending,
+        policeDefender, defenderCanRetreat, retreatOptions, retreatingSide, pendingBossRetreat, gloryAwards, glorySharePending,
         pendingRetreatRequest, pendingBackshot, backshotResult, totalLosses,
         rollReadyPlayers: rollReadyPlayers ?? [],
         currentRound

@@ -44,7 +44,7 @@ export function createQuestState(room, map) {
     }
     shuffle(drawPile);
     for (const card of drawPile) card.issuedAfterSeq = 0;
-    const players = (room.gameSettings?.playerOrder ?? []).map(num);
+    const players = (room.gameSettings?.playingPlayerIDs ?? room.gameSettings?.playerOrder ?? []).map(num);
     const handSize = Math.max(1, Math.floor(num(room.gameSettings?.questHandSize) || 3));
     if (drawPile.length < players.length * handSize) throw new Error("В колоде недостаточно карточек для раздачи.");
     const hands = Object.fromEntries(players.map(id => [String(id), drawPile.splice(0, handSize)]));
@@ -54,7 +54,7 @@ export function createQuestState(room, map) {
 
 function ensureQuestTurnTracking(state, room) {
     state.deckId ??= randomUUID();
-    const playerIDs = (room?.gameSettings?.playerOrder ?? []).map(num);
+    const playerIDs = (room?.gameSettings?.playingPlayerIDs ?? room?.gameSettings?.playerOrder ?? []).map(num);
     if (!state.playerTurnSerials || typeof state.playerTurnSerials !== "object") {
         state.playerTurnSerials = Object.fromEntries(playerIDs.map(id => [String(id), 1]));
     }
@@ -217,6 +217,7 @@ export async function client_claimQuest(socket, request) {
       try {
         const current = roomsDB.get(roomID);
         if (!current || !(current.playersState ?? []).some(player => num(player.id) === playerID)) return;
+        if (!(current.gameSettings?.playingPlayerIDs ?? current.gameSettings?.playerOrder ?? []).map(num).includes(playerID)) return;
         const room = clone(current); const state = room.questState;
         if (!state) return sendToPlayer(playerID, { command: "questResult", roomID, ok: false,
             instanceId: request?.instanceId, requestDeckId: request?.deckId ?? null,
@@ -225,41 +226,53 @@ export async function client_claimQuest(socket, request) {
         const currentTurnSerial = Number(state.playerTurnSerials[String(playerID)]) || 0;
         const sendResult = (ok, extra = {}) => sendToPlayer(playerID, { command: "questResult", roomID, ok,
             instanceId: request?.instanceId, currentTurnSerial,
+            instanceIds: (request?.claims ?? []).map(item => item.instanceId).filter(Boolean),
             requestDeckId: request?.deckId ?? null, deckId: state.deckId,
             turnSerial: Number(request?.turnSerial ?? currentTurnSerial) || currentTurnSerial, ...extra });
         const hand = state?.hands?.[String(playerID)];
         if (request.deckId && request.deckId !== state.deckId) {
             return sendResult(false, { cards: clone(hand ?? []), reason: "staleDeck", text: "Колода квестов обновилась. Откройте актуальные квесты." });
         }
-        const index = hand?.findIndex(card => card.instanceId === request.instanceId) ?? -1;
-        if (index < 0) return sendResult(false, { text: "Эта карточка уже выполнена или не принадлежит вам." });
-        const card = hand[index];
-        if (!validateClaim(room, playerID, card, request.eventId)) return sendResult(false, { text: "Сервер не подтвердил выполнение квеста." });
-        const evidenceEvent = request.eventId
-            ? state.events.find(item => item.eventId === request.eventId && num(item.playerID) === playerID)
-            : null;
-        const turnSerial = Number(evidenceEvent?.turnSerial ?? currentTurnSerial) || 0;
-        if (turnSerial < 1) return sendResult(false, { turnSerial, text: "Этот ход ещё не начался." });
-        const playerClaims = state.claimedTurns[String(playerID)] ??= {};
-        if (playerClaims[String(turnSerial)]) {
-            return sendResult(false, { turnSerial, reason: "turnLimit", text: "За один свой ход можно засчитать только один квест." });
+        const claims = Array.isArray(request.claims) ? request.claims
+            : [{ instanceId: request.instanceId, eventId: request.eventId ?? null }];
+        const uniqueClaims = [...new Map(claims.filter(item => item?.instanceId)
+            .map(item => [String(item.instanceId), item])).values()];
+        if (!uniqueClaims.length || uniqueClaims.length !== claims.length) return sendResult(false, { text: "Выберите хотя бы один квест." });
+        const validated = [];
+        for (const claim of uniqueClaims) {
+            const index = hand?.findIndex(card => card.instanceId === claim.instanceId) ?? -1;
+            if (index < 0) return sendResult(false, { text: "Одна из карточек уже выполнена или не принадлежит вам." });
+            const card = hand[index];
+            if (!validateClaim(room, playerID, card, claim.eventId)) return sendResult(false, { text: "Сервер не подтвердил выполнение одного из квестов." });
+            const evidenceEvent = claim.eventId
+                ? state.events.find(item => item.eventId === claim.eventId && num(item.playerID) === playerID)
+                : null;
+            const turnSerial = Number(evidenceEvent?.turnSerial ?? currentTurnSerial) || 0;
+            if (turnSerial < 1 || turnSerial !== Number(request.turnSerial ?? currentTurnSerial)) {
+                return sendResult(false, { text: "Квест относится к другому ходу." });
+            }
+            validated.push({ claim, index, card, turnSerial });
         }
-        const [completed] = hand.splice(index, 1);
-        playerClaims[String(turnSerial)] = true;
-        state.drawPile.push(completed);
-        const replacement = state.drawPile.shift();
-        if (replacement) {
-            replacement.issuedAfterSeq = state.events.at(-1)?.seq ?? 0;
-            hand.push(replacement);
-        }
-        const award = awardGlory(room, playerID, 1, `quest:${completed.questId}`);
-        Object.assign(current, { questState: state, playersState: room.playersState, gameState: room.gameState });
-        sendResult(true, { turnSerial, questId: completed.questId, award, cards: clone(hand), winner: room.gameState.gloryWinner ?? null });
-        try {
-            await sendALL_roomUPD("questScore", { roomID, award,
-                gloryWinner: room.gameState.gloryWinner ?? null,
-                questId: completed.questId,
+        const awards = [];
+        for (const item of validated.sort((a, b) => b.index - a.index)) {
+            const [completed] = hand.splice(item.index, 1);
+            state.drawPile.push(completed);
+            const replacement = state.drawPile.shift();
+            if (replacement) {
+                replacement.issuedAfterSeq = state.events.at(-1)?.seq ?? 0;
+                hand.push(replacement);
+            }
+            const award = awardGlory(room, playerID, 1, `quest:${completed.questId}`);
+            awards.push({ instanceId: completed.instanceId, questId: completed.questId, award,
                 questText: completed.definition?.text ?? completed.definition?.name ?? completed.definition?.title ?? null });
+        }
+        awards.reverse();
+        Object.assign(current, { questState: state, playersState: room.playersState, gameState: room.gameState });
+        const turnSerial = validated[0].turnSerial;
+        sendResult(true, { turnSerial, instanceIds: awards.map(item => item.instanceId), awards, cards: clone(hand), winner: room.gameState.gloryWinner ?? null });
+        try {
+            for (const item of awards) await sendALL_roomUPD("questScore", { roomID, award: item.award,
+                gloryWinner: room.gameState.gloryWinner ?? null, questId: item.questId, questText: item.questText });
         } catch (error) {
             console.error(`[QUEST] Score broadcast failed for room ${roomID}:`, error?.message ?? error);
         }

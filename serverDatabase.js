@@ -114,13 +114,13 @@ export async function insertDatabaseObject(
             .select()
             .single();
         if (error) {
-            console.error(`[DB] Insert failed for ${table}:`, error.message);
+            console.error(`[DB] Insert failed for ${table}:`, { message: error.message, code: error.code, details: error.details, hint: error.hint });
             if (error.code === "23505") return { databaseError: "duplicate" };
             return null;
         }
         return data;
     } catch (error) {
-        console.error(`[DB] Insert failed for ${table}:`, error?.message ?? error);
+        console.error(`[DB] Insert failed for ${table}:`, { message: error?.message ?? String(error), code: error?.code, details: error?.details, hint: error?.hint });
         return null;
     }
 

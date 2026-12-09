@@ -72,7 +72,7 @@ export async function checkPoliceDefeatAfterAddition(roomInfo, previousCount) {
     const currentCount = policeFacilityCount(roomInfo);
     if (currentCount <= Number(previousCount)) return null;
     const playerCount = Math.max(1, Math.floor(Number(roomInfo.gameSettings?.initialPlayerCount)
-        || new Set((roomInfo.gameSettings?.playerOrder ?? []).map(Number)).size));
+        || new Set((roomInfo.gameSettings?.playingPlayerIDs ?? roomInfo.gameSettings?.playerOrder ?? []).map(Number)).size));
     const configuredLimit = Number(roomInfo.gameSettings?.policeDefeatLimit);
     const limit = roomInfo.gameSettings?.policeDefeatLimitMode === "manual" && Number.isFinite(configuredLimit)
         ? Math.max(1, Math.floor(configuredLimit)) : (3 * playerCount) - 1;
