@@ -167,8 +167,8 @@ async function startNewGame(socket, requestData = {}) {
         || allowedPhases.some(phase => !settings.phaseOrder.includes(phase))) {
         return sendError(playerID, "Проверьте порядок фаз: каждая фаза должна встречаться ровно один раз.");
     }
-    const roomPlayerOrder = (settings.playerOrder ?? []).map(n);
-    const playingPlayerIDs = new Set((settings.playingPlayerIDs ?? roomPlayerOrder).map(n));
+    const roomPlayerOrder = (settings.roomPlayerOrder ?? settings.playerOrder ?? []).map(n);
+    const playingPlayerIDs = new Set((settings.playingPlayerIDs ?? settings.playerOrder ?? roomPlayerOrder).map(n));
     const playerOrder = settings.playerOrderMode === "random" ? shuffle(roomPlayerOrder) : roomPlayerOrder;
     const playersByID = new Map((room.playersState ?? []).map(player => [n(player.id), player]));
     if (roomPlayerOrder.length !== playersByID.size || new Set(roomPlayerOrder).size !== roomPlayerOrder.length

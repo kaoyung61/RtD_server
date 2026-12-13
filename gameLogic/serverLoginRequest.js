@@ -281,7 +281,7 @@ function normalizedRoomSettings(input, existing, players) {
         || CONFIGURABLE_PHASES.some(phase => !phaseOrder.includes(phase))) {
         throw new Error("Укажите каждую фазу ровно один раз.");
     }
-    const playerOrder = (input.playerOrder ?? []).map(Number);
+    const playerOrder = (input.roomPlayerOrder ?? input.playerOrder ?? []).map(Number);
     const playerIDs = players.map(player => Number(player.id));
     if (playerOrder.length !== playerIDs.length || new Set(playerOrder).size !== playerIDs.length
         || playerIDs.some(id => !playerOrder.includes(id))) {
@@ -291,7 +291,8 @@ function normalizedRoomSettings(input, existing, players) {
     if ([...playingPlayerIDs].some(id => !playerIDs.includes(id))) throw new Error("Список играющих содержит неизвестного участника.");
     if (playingPlayerIDs.size < 2) throw new Error("Для игры нужно выбрать минимум двух игроков.");
     settings.phaseOrder = [...phaseOrder];
-    settings.playerOrder = [...playerOrder];
+    settings.roomPlayerOrder = [...playerOrder];
+    settings.playerOrder = playerOrder.filter(id => playingPlayerIDs.has(id));
     settings.playingPlayerIDs = playerOrder.filter(id => playingPlayerIDs.has(id));
     const colorByPlayer = new Map((input.playerColors ?? []).map(item => [Number(item.playerID), String(item.color)]));
     for (const player of players) {
