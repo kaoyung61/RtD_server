@@ -278,13 +278,14 @@ const CONFIGURABLE_PHASES = ["balance", "move", "attack", "police", "hire"];
 const ROOM_SETTING_LIMITS = {
     initialBandits: [1, 500], startingMoney: [0, 100000000], policeBandits: [1, 500],
     policeDepartments: [0, 200], policeRaid: [1, 1000], policeDefeatLimit: [1, 1000],
-    gloryToWin: [1, 1000], questHandSize: [1, 10]
+    gloryToWin: [1, 1000], questHandSize: [1, 10], policeStationGlory: [0, 1000], policeDepartmentGlory: [0, 1000]
 };
 const POLICE_DEPARTMENT_CAPTURE_RULES = new Set(["none", "random_territory", "same_district_other_territory", "replace_on_territory"]);
 const ROOM_SETTING_LABELS = {
     initialBandits: "стартовые бандиты", startingMoney: "стартовые деньги", policeBandits: "бандиты полиции",
     policeDepartments: "число полицейских департаментов", policeRaid: "порог полицейского рейда",
-    policeDefeatLimit: "порог поражения от полиции", gloryToWin: "порог славы для победы", questHandSize: "размер руки квестов"
+    policeDefeatLimit: "порог поражения от полиции", gloryToWin: "порог славы для победы", questHandSize: "размер руки квестов",
+    policeStationGlory: "слава за уничтожение полицейского участка", policeDepartmentGlory: "слава за уничтожение полицейского департамента"
 };
 
 function normalizedRoomSettings(input, existing, players) {

@@ -149,7 +149,7 @@ async function startNewGame(socket, requestData = {}) {
 
     const settings = room.gameSettings ?? {};
     for (const [key, fallback] of Object.entries({ initialBandits: 20, startingMoney: 1000, policeDepartments: 3, policeBandits: 15,
-        policeRaid: 4, policeDefeatLimit: 8, gloryToWin: 10, questHandSize: 3 })) {
+        policeRaid: 4, policeDefeatLimit: 8, gloryToWin: 10, questHandSize: 3, policeStationGlory: 2, policeDepartmentGlory: 3 })) {
         if (settings[key] == null || !Number.isFinite(Number(settings[key]))) settings[key] = fallback;
     }
     settings.playerOrderMode ??= "manual";

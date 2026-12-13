@@ -1087,10 +1087,10 @@ async function finishBattle(roomInfo, battle, resolution) {
     const gloryAwards = [];
     const gloryRoom = { ...roomInfo, playersState, gameState: roomInfo.gameState };
     if (winner === "attacker" && targetOwnerBeforeBattle === -1) {
-        const award = awardGlory(gloryRoom, attackerPlayer.id, 2, "policeStationCaptured");
+        const award = awardGlory(gloryRoom, attackerPlayer.id, Number(roomInfo.gameSettings?.policeStationGlory ?? 2), "policeStationCaptured");
         if (award) gloryAwards.push(award);
     } else if (winner === "attacker" && targetOwnerBeforeBattle === -2) {
-        const award = awardGlory(gloryRoom, attackerPlayer.id, 3, "policeDepartmentCaptured");
+        const award = awardGlory(gloryRoom, attackerPlayer.id, Number(roomInfo.gameSettings?.policeDepartmentGlory ?? 3), "policeDepartmentCaptured");
         if (award) gloryAwards.push(award);
     }
 
@@ -1236,9 +1236,9 @@ async function finishDoubleBattle(roomInfo, battle, resolution) {
     const gloryAwards = [];
     const gloryRoom = { ...roomInfo, playersState, gameState: roomInfo.gameState };
     if (attackerWon && Number(battle.targetOwnerBefore) === -1) {
-        const award = awardGlory(gloryRoom, battle.attackerID, 2, "policeStationCaptured"); if (award) gloryAwards.push(award);
+        const award = awardGlory(gloryRoom, battle.attackerID, Number(roomInfo.gameSettings?.policeStationGlory ?? 2), "policeStationCaptured"); if (award) gloryAwards.push(award);
     } else if (attackerWon && Number(battle.targetOwnerBefore) === -2) {
-        const award = awardGlory(gloryRoom, battle.attackerID, 3, "policeDepartmentCaptured"); if (award) gloryAwards.push(award);
+        const award = awardGlory(gloryRoom, battle.attackerID, Number(roomInfo.gameSettings?.policeDepartmentGlory ?? 3), "policeDepartmentCaptured"); if (award) gloryAwards.push(award);
     }
     const policeCaptureAward = gloryAwards.find(award => Number(award.playerID) === Number(battle.attackerID)
         && ["policeStationCaptured", "policeDepartmentCaptured"].includes(award.reason));
