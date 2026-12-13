@@ -161,7 +161,7 @@ let roomUpdateSequence = 0;
 function roomSummary(room) {
     return {
         id: Number(room.id), name: room.name, map: room.map,
-        playersCount: room.playersState?.length ?? 0,
+        playersCount: roomMembersForRoom(room).length,
         maxPlayers: Number(room.maxPlayers) || 4,
         hasPassword: Boolean(room.passwordHash),
         adminPlayerID: Number(room.adminPlayerID)
@@ -182,6 +182,20 @@ function makeRoomPlayer(player, existingPlayers = []) {
         life: 3, boss: { pos: null, active: true }, generals: [], prisoners: [],
         balance: { playerMoney: 1000, playerMoneyNextMove: 0 }, gloryPoints: 0
     };
+}
+
+export function roomMembersForRoom(room) {
+    const known = [...(room.roomMembers ?? []), ...(room.playersState ?? [])];
+    const byID = new Map(known.map(member => [Number(member.id), member]));
+    const configuredIDs = room.gameSettings?.nextGameConfig?.gameSettings?.roomPlayerOrder
+        ?? room.gameSettings?.roomPlayerOrder ?? room.gameSettings?.playerOrder ?? [];
+    for (const id of configuredIDs) {
+        const playerID = Number(id);
+        if (byID.has(playerID)) continue;
+        const account = playersDB.get(playerID);
+        if (account) byID.set(playerID, makeRoomPlayer(account, [...byID.values()]));
+    }
+    return [...byID.values()];
 }
 
 function sendRoomActionError(socket, text) {
@@ -205,7 +219,7 @@ export async function client_searchRooms(socket, data = {}) {
     if (!query) return sendRoomActionError(socket, "Введите номер или название комнаты.");
     const rooms = [...roomsDB.values()]
         .filter(room => {
-            const isMember = (room.playersState ?? []).some(player => Number(player.id) === playerID);
+            const isMember = roomMembersForRoom(room).some(player => Number(player.id) === playerID);
             const isMatch = String(room.id) === query || String(room.name ?? "").toLowerCase().includes(query);
             const waitingForPlayers = room.gameState?.activePhase === "lobby";
             return isMatch && (isMember || waitingForPlayers);
@@ -281,7 +295,7 @@ function normalizedRoomSettings(input, existing, players) {
         || CONFIGURABLE_PHASES.some(phase => !phaseOrder.includes(phase))) {
         throw new Error("Укажите каждую фазу ровно один раз.");
     }
-    const playerOrder = (input.roomPlayerOrder ?? input.playerOrder ?? []).map(Number);
+    const playerOrder = (input.roomPlayerOrder ?? players.map(player => Number(player.id))).map(Number);
     const playerIDs = players.map(player => Number(player.id));
     if (playerOrder.length !== playerIDs.length || new Set(playerOrder).size !== playerIDs.length
         || playerIDs.some(id => !playerOrder.includes(id))) {
@@ -329,7 +343,7 @@ export async function client_updateRoomSettings(socket, data = {}) {
     const roomID = Number(data.roomID);
     const room = roomsDB.get(roomID);
     if (!room || Number(room.adminPlayerID) !== playerID) return sendRoomActionError(socket, "Настройки комнаты может менять только её администратор.");
-    if (!(room.playersState ?? []).some(player => Number(player.id) === playerID)) return sendRoomActionError(socket, "Вы не состоите в этой комнате.");
+    if (!roomMembersForRoom(room).some(player => Number(player.id) === playerID)) return sendRoomActionError(socket, "Вы не состоите в этой комнате.");
     if (roomMembershipLocks.has(roomID)) return sendRoomActionError(socket, "Комната сейчас обновляется. Повторите попытку через секунду.");
     roomMembershipLocks.add(roomID);
     try {
@@ -346,7 +360,7 @@ export async function client_updateRoomSettings(socket, data = {}) {
     if (newPassword.length > 128) return sendRoomActionError(socket, "Пароль комнаты не может быть длиннее 128 символов.");
     let gameSettings;
     try { gameSettings = normalizedRoomSettings(data.gameSettings ?? {},
-        room.gameSettings?.nextGameConfig?.gameSettings ?? room.gameSettings ?? {}, room.playersState ?? []); }
+        room.gameSettings?.nextGameConfig?.gameSettings ?? room.gameSettings ?? {}, roomMembersForRoom(room)); }
     catch (error) { return sendRoomActionError(socket, error.message || "Проверьте настройки игры."); }
     delete gameSettings.nextGameConfig;
     if (gameSettings.playingPlayerIDs.length > maxPlayers) return sendRoomActionError(socket, "Число выбранных игроков превышает установленный максимум.");
@@ -355,20 +369,21 @@ export async function client_updateRoomSettings(socket, data = {}) {
     const passwordBase = isLobby ? room.passwordHash : stagedConfig?.passwordHash ?? room.passwordHash;
     const nextPasswordHash = data.removePassword ? null : newPassword ? hashPassword(newPassword) : passwordBase ?? null;
     const config = { name, map: map.name, maxPlayers, passwordHash: nextPasswordHash, gameSettings };
-    const previousColors = new Map((room.playersState ?? []).map(member => [Number(member.id), member.color]));
+    const members = roomMembersForRoom(room);
+    const previousColors = new Map(members.map(member => [Number(member.id), member.color]));
     const colors = new Map((data.playerColors ?? []).map(item => [Number(item.playerID), String(item.color)]));
     const allowedColors = /^#[0-9a-f]{6}$/i;
-    for (const member of room.playersState ?? []) {
+    for (const member of members) {
         const color = colors.get(Number(member.id));
         if (color && allowedColors.test(color)) member.color = color;
     }
     const previous = isLobby ? room : stagedConfig ?? room;
     const configChanged = previous.name !== name || previous.map !== map.name || Number(previous.maxPlayers) !== maxPlayers
         || JSON.stringify(previous.gameSettings ?? {}) !== JSON.stringify(gameSettings);
-    const colorsChanged = (room.playersState ?? []).some(member => previousColors.get(Number(member.id)) !== member.color);
+    const colorsChanged = members.some(member => previousColors.get(Number(member.id)) !== member.color);
     const passwordChanged = Boolean(data.removePassword && passwordBase) || Boolean(newPassword);
     const patch = isLobby ? { ...config, playersState: room.playersState }
-        : { playersState: room.playersState, gameSettings: { ...(room.gameSettings ?? {}), nextGameConfig: config } };
+        : { gameSettings: { ...(room.gameSettings ?? {}), nextGameConfig: config } };
     if (configChanged || passwordChanged || colorsChanged) {
         const saved = await writeDatabaseObject("rooms", "id", roomID, patch);
         if (!saved || saved.databaseError) {
@@ -378,10 +393,10 @@ export async function client_updateRoomSettings(socket, data = {}) {
     }
     Object.assign(room, patch);
     const summary = roomSummary(room);
-    for (const member of room.playersState ?? []) {
+    for (const member of roomMembersForRoom(room)) {
         sendToPlayer(Number(member.id), { command: "roomSettingsUpdated", room: summary,
             gameSettings: room.gameSettings, nextGameConfig: publicNextGameConfig(room.gameSettings?.nextGameConfig),
-            playersState: room.playersState, membersChanged: true });
+            playersState: room.playersState, roomMembers: members, membersChanged: true });
     }
     } finally {
         roomMembershipLocks.delete(roomID);
@@ -398,8 +413,9 @@ export async function client_joinRoom(socket, data = {}) {
     if (roomMembershipLocks.has(roomID)) return sendRoomActionError(socket, "Комната сейчас обновляется. Попробуйте ещё раз.");
     roomMembershipLocks.add(roomID);
     try {
+        const members = roomMembersForRoom(room);
         const currentPlayers = room.playersState ?? [];
-        if (currentPlayers.some(item => Number(item.id) === playerID)) {
+        if (members.some(item => Number(item.id) === playerID)) {
             const playerRooms = (player.rooms ?? []).map(Number);
             if (!playerRooms.includes(roomID)) {
                 playerRooms.push(roomID);
@@ -410,19 +426,39 @@ export async function client_joinRoom(socket, data = {}) {
             sendToSocket(socket, { command: "RoomConnection", room: roomSummary(room), playerID });
             return;
         }
-        if (room.gameState?.activePhase !== "lobby") return sendRoomActionError(socket, "Игра уже началась, новые игроки не могут подключиться.");
+        const isLobby = room.gameState?.activePhase === "lobby";
         const inviteIndex = data.inviteId ? (room.gameState.pendingInvites ?? []).findIndex(item => item.id === data.inviteId && Number(item.playerID) === playerID) : -1;
         const acceptedInvite = inviteIndex >= 0 && Number(data.invitedPlayerID) === playerID;
         if (room.passwordHash && !acceptedInvite && !verifyPassword(String(data.password ?? ""), room.passwordHash)) {
             return sendRoomActionError(socket, "Неверный пароль комнаты.");
         }
-        const nextPlayers = [...currentPlayers, makeRoomPlayer(player, currentPlayers)];
-        const nextSettings = { ...(room.gameSettings ?? {}), playerOrder: [...(room.gameSettings?.playerOrder ?? []), playerID] };
-        if (Array.isArray(nextSettings.playingPlayerIDs) && nextSettings.playingPlayerIDs.length < Number(room.maxPlayers)) nextSettings.playingPlayerIDs = [...nextSettings.playingPlayerIDs, playerID];
+        const nextMembers = [...members, makeRoomPlayer(player, members)];
+        const nextPlayers = isLobby ? nextMembers : currentPlayers;
+        const nextSettings = { ...(room.gameSettings ?? {}) };
+        const staged = nextSettings.nextGameConfig;
+        const stagedSettings = { ...(staged?.gameSettings ?? nextSettings) };
+        delete stagedSettings.nextGameConfig;
+        const priorRoomOrder = stagedSettings.roomPlayerOrder ?? members.map(item => Number(item.id));
+        const roomOrder = [...priorRoomOrder.map(Number), playerID];
+        stagedSettings.roomPlayerOrder = roomOrder;
+        stagedSettings.playingPlayerIDs ??= [...(stagedSettings.playerOrder ?? roomOrder)];
+        stagedSettings.playerOrder ??= [...stagedSettings.playingPlayerIDs];
+        if (isLobby) {
+            nextSettings.roomPlayerOrder = roomOrder;
+            nextSettings.playingPlayerIDs = [...stagedSettings.playingPlayerIDs];
+            nextSettings.playerOrder = [...stagedSettings.playerOrder];
+            nextSettings.playingPlayerIDs = nextSettings.playingPlayerIDs.filter(id => Number(id) !== playerID);
+            nextSettings.playerOrder = nextSettings.playerOrder.filter(id => Number(id) !== playerID);
+        } else {
+            nextSettings.nextGameConfig = { name: staged?.name ?? room.name, map: staged?.map ?? room.map,
+                maxPlayers: Number(staged?.maxPlayers ?? room.maxPlayers), passwordHash: staged?.passwordHash ?? room.passwordHash ?? null,
+                gameSettings: stagedSettings };
+        }
         const nextGameState = { ...(room.gameState ?? {}) };
         if (acceptedInvite) nextGameState.pendingInvites = (nextGameState.pendingInvites ?? []).filter((_, index) => index !== inviteIndex);
         const playerRooms = [...new Set([...(player.rooms ?? []).map(Number), roomID])];
-        const roomSaved = await writeDatabaseObject("rooms", "id", roomID, { playersState: nextPlayers, gameSettings: nextSettings, ...(acceptedInvite ? { gameState: nextGameState } : {}) });
+        const roomPatch = { playersState: nextPlayers, gameSettings: nextSettings, ...(acceptedInvite ? { gameState: nextGameState } : {}) };
+        const roomSaved = await writeDatabaseObject("rooms", "id", roomID, roomPatch);
         if (!roomSaved) return sendRoomActionError(socket, "Не удалось сохранить подключение к комнате.");
         const playerSaved = await writeDatabaseValue("players", "id", playerID, "rooms", playerRooms);
         if (!playerSaved) {
@@ -432,13 +468,15 @@ export async function client_joinRoom(socket, data = {}) {
         }
 
         room.playersState = nextPlayers;
+        room.roomMembers = nextMembers;
         room.gameSettings = nextSettings;
         if (acceptedInvite) room.gameState = nextGameState;
         player.rooms = playerRooms;
         for (const member of nextPlayers) {
             if (Number(member.id) === playerID) continue;
             sendToPlayer(Number(member.id), { command: "roomSettingsUpdated", room: roomSummary(room),
-                gameSettings: nextSettings, playersState: nextPlayers, membersChanged: true });
+                gameSettings: nextSettings, nextGameConfig: publicNextGameConfig(nextSettings.nextGameConfig),
+                playersState: nextPlayers, roomMembers: nextMembers, membersChanged: true });
         }
         sendToSocket(socket, { command: "RoomConnection", room: roomSummary(room), playerID });
     } finally {
@@ -449,7 +487,7 @@ export async function client_joinRoom(socket, data = {}) {
 export function sendPendingRoomInvitations(playerID) {
     for (const room of roomsDB.values()) {
         const invite = (room.gameState?.pendingInvites ?? []).find(item => Number(item.playerID) === Number(playerID));
-        if (!invite || room.gameState?.activePhase !== "lobby") continue;
+        if (!invite) continue;
         const inviter = playersDB.get(Number(invite.invitedBy));
         sendToPlayer(Number(playerID), { command: "roomInvitation", inviteId: invite.id, roomID: Number(room.id),
             roomName: room.name, map: room.map, inviterName: inviter?.name || inviter?.login || "Игрок" });
@@ -461,10 +499,9 @@ export async function client_invitePlayer(socket, data = {}) {
     const room = roomsDB.get(Number(data.roomID));
     const login = String(data.login ?? "").trim().toLowerCase();
     if (!room || Number(room.adminPlayerID) !== playerID) return sendRoomActionError(socket, "Приглашать может только администратор комнаты.");
-    if (room.gameState?.activePhase !== "lobby") return sendRoomActionError(socket, "Приглашать можно только до начала игры.");
     const invitee = [...playersDB.values()].find(item => String(item.login ?? "").trim().toLowerCase() === login);
     if (!invitee) return sendRoomActionError(socket, "Игрок с таким логином не найден.");
-    if (Number(invitee.id) === playerID || room.playersState.some(item => Number(item.id) === Number(invitee.id))) return sendRoomActionError(socket, "Этот игрок уже находится в комнате.");
+    if (Number(invitee.id) === playerID || roomMembersForRoom(room).some(item => Number(item.id) === Number(invitee.id))) return sendRoomActionError(socket, "Этот игрок уже находится в комнате.");
     room.gameState.pendingInvites ??= [];
     if (room.gameState.pendingInvites.some(item => Number(item.playerID) === Number(invitee.id))) return sendRoomActionError(socket, "Приглашение этому игроку уже отправлено.");
     const invite = { id: randomUUID(), playerID: Number(invitee.id), invitedBy: playerID };
@@ -480,7 +517,7 @@ export async function client_respondRoomInvite(socket, data = {}) {
     const playerID = Number(getPlayerId(socket));
     const roomID = Number(data.roomID);
     const room = roomsDB.get(roomID);
-    if (!room || room.gameState?.activePhase !== "lobby") return sendRoomActionError(socket, "Комната уже недоступна.");
+    if (!room) return sendRoomActionError(socket, "Комната уже недоступна.");
     const inviteIndex = (room.gameState.pendingInvites ?? []).findIndex(item => item.id === data.inviteId && Number(item.playerID) === playerID);
     if (inviteIndex < 0) return sendRoomActionError(socket, "Приглашение уже обработано или истекло.");
     if (!data.accept) {
@@ -601,6 +638,7 @@ export async function sendRoomState(playerID, RoomID) {
         gameSettings: gameSettings,
         nextGameConfig: publicNextGameConfig(gameSettings.nextGameConfig),
         playersState: playersState,
+        roomMembers: roomMembersForRoom(roomsDB.get(roomID)),
         territoriesState: territoriesState,
         adminPlayerID: readMemoryValue(roomsDB, "id", roomID, "adminPlayerID"),
         activeTurn: publicActiveTurn(activeTurn),
@@ -624,7 +662,7 @@ export async function sendALL_roomUPD(type, requestData){
         updInfo:requestData
     };
     // Send once to each connected room member, even if IDs use mixed string/number types.
-    const roomPlayerIDs = new Set(roomInfo.playersState.map(player => Number(player.id)));
+    const roomPlayerIDs = new Set((roomInfo.roomMembers ?? roomInfo.playersState).map(player => Number(player.id)));
     const sentPlayerIDs = new Set();
     for (const [playerID, socket] of playerSockets.entries()) {
         const normalizedPlayerID = Number(playerID);

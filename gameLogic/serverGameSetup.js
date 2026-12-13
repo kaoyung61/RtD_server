@@ -1,7 +1,7 @@
 import { getPlayerId, sendToPlayer } from "../serverNetwork.js";
 import { roomsDB, activeBattles } from "../serverMemory.js";
 import { writeDatabaseObject } from "../serverDatabase.js";
-import { sendALL_roomUPD, publicActiveTurn, publicNextGameConfig } from "./serverLoginRequest.js";
+import { sendALL_roomUPD, publicActiveTurn, publicNextGameConfig, roomMembersForRoom } from "./serverLoginRequest.js";
 import { mapForRoom, setupTargetsForRoom } from "./serverGameSetupUtils.js";
 import { calculatePlayerBalance, makePhaseSnapshot } from "./serverGameLogic.js";
 import { resetQuestDeck, sendStateQuestEvidence } from "./serverQuests.js";
@@ -59,6 +59,7 @@ function publicRoomState(room) {
         gameState,
         gameSettings: settings,
         playersState: room.playersState,
+        roomMembers: room.roomMembers ?? room.playersState,
         territoriesState: room.territoriesState,
         activeTurn: publicActiveTurn(room.activeTurn),
         activeBattle: null
@@ -143,6 +144,9 @@ async function startNewGame(socket, requestData = {}) {
         room.gameSettings = structuredClone(pending.gameSettings);
     }
 
+    room.roomMembers = roomMembersForRoom(room);
+    room.playersState = room.roomMembers;
+
     const settings = room.gameSettings ?? {};
     for (const [key, fallback] of Object.entries({ initialBandits: 20, startingMoney: 1000, policeDepartments: 3, policeBandits: 15,
         policeRaid: 4, policeDefeatLimit: 8, gloryToWin: 10, questHandSize: 3 })) {
@@ -167,9 +171,10 @@ async function startNewGame(socket, requestData = {}) {
         || allowedPhases.some(phase => !settings.phaseOrder.includes(phase))) {
         return sendError(playerID, "Проверьте порядок фаз: каждая фаза должна встречаться ровно один раз.");
     }
-    const roomPlayerOrder = (settings.roomPlayerOrder ?? settings.playerOrder ?? []).map(n);
+    const roomPlayerOrder = (settings.roomPlayerOrder ?? (room.playersState ?? []).map(player => n(player.id))).map(n);
     const playingPlayerIDs = new Set((settings.playingPlayerIDs ?? settings.playerOrder ?? roomPlayerOrder).map(n));
-    const playerOrder = settings.playerOrderMode === "random" ? shuffle(roomPlayerOrder) : roomPlayerOrder;
+    const activeRoomPlayerOrder = roomPlayerOrder.filter(id => playingPlayerIDs.has(id));
+    const playerOrder = settings.playerOrderMode === "random" ? shuffle(activeRoomPlayerOrder) : activeRoomPlayerOrder;
     const playersByID = new Map((room.playersState ?? []).map(player => [n(player.id), player]));
     if (roomPlayerOrder.length !== playersByID.size || new Set(roomPlayerOrder).size !== roomPlayerOrder.length
         || roomPlayerOrder.some(id => !playersByID.has(id)) || [...playingPlayerIDs].some(id => !roomPlayerOrder.includes(id))) {
@@ -297,7 +302,8 @@ async function startNewGame(socket, requestData = {}) {
     room.gameSettings = settings;
     room.territoriesState = territories;
     room.playersState = playersState;
-    room.gameState = { turnNumber: 1, activePhase: "setup", activePlayer: setup.playerIndex + 1, policeLevel: 0, setup };
+    room.gameState = { turnNumber: 1, activePhase: "setup", activePlayer: setup.playerIndex + 1, policeLevel: 0, setup,
+        ...(room.gameState?.pendingInvites?.length ? { pendingInvites: room.gameState.pendingInvites } : {}) };
     room.activeTurn = { hire: [], move: [], attack: [], balance: [], attackOccurred: false, policeEscalationAttackCount: 0, policeAttackOccurred: false };
     room.questState = null;
     return persistAndBroadcast(room, playerID, true);

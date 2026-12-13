@@ -35,10 +35,7 @@ export function setupTargetsForRoom(room, playerID) {
         return [...ownedIDs].some(ownedID => neighborsOf(ownedID).includes(territoryID));
     }).map(territory => n(territory.id)).sort((a, b) => a - b);
 
-    // Expand onto free neighboring territory first. If the frontier is blocked,
-    // let the player finish placing the starting bandits on their own territory.
-    return freeNeighbors.length
-        ? freeNeighbors
-        : room.territoriesState.filter(territory => n(territory.owner) === n(playerID))
-            .map(territory => n(territory.id)).sort((a, b) => a - b);
+    const ownedTerritoryIDs = [...ownedIDs];
+    // Starting bandits can reinforce owned territory or expand to a free neighbor.
+    return [...new Set([...ownedTerritoryIDs, ...freeNeighbors])].sort((a, b) => a - b);
 }
