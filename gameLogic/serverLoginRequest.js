@@ -155,7 +155,7 @@ export async function client_requestLobby(socket, request) {
 }
 
 const roomMembershipLocks = new Set();
-const playerColors = ["#c83c35", "#3576c8", "#3b9c58", "#b77a25", "#8a55b4", "#d14f8c", "#279b9b", "#717a83"];
+const playerColors = ["#c83c35", "#2450d8", "#c4c51c", "#b77a25", "#8a55b4", "#d14f8c", "#279b9b", "#717a83"];
 let roomUpdateSequence = 0;
 
 function roomSummary(room) {

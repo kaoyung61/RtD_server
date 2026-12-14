@@ -690,7 +690,9 @@ export async function client_requestBattleRetreat(socket, request) {
     const playerId = Number(getPlayerId(socket));
     const roomInfo = roomsDB.get(numericId(request.roomID));
     const battle = roomInfo && activeBattles.get(numericId(roomInfo.id));
-    if (battle?.policeDefender) return sendError(playerId, "battlePoliceCannotRetreat", "Полиция не отступает с участка.");
+    if (battle?.policeDefender && playerId === Number(battle.defenderID)) {
+        return sendError(playerId, "battlePoliceCannotRetreat", "Полиция не отступает с участка.");
+    }
     if (!battle || !["await_rolls", "rolling"].includes(battle.status)) return sendError(playerId, "battleNotActive", "Сейчас нельзя отступить из этого боя.");
     const participant = battle.isDoubleAttack && battle.attacker.participants?.find(item => Number(item.playerID) === playerId && !item.retreated);
     const side = participant ? "attacker" : playerId === battle.attackerID ? "attacker" : playerId === battle.defenderID ? "defender" : null;
