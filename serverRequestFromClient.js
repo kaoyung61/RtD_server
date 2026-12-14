@@ -28,6 +28,7 @@ import { client_requestAttack, client_battleRoll, client_battleDefenderDecision,
 import { client_startNewGame, client_setupPlacement } from "./gameLogic/serverGameSetup.js";
 import { client_claimQuest } from "./gameLogic/serverQuests.js";
 import { client_claimGameVictory } from "./gameLogic/glory.js";
+import { client_adminEditGame } from "./gameLogic/serverAdmin.js";
 
 
 
@@ -159,6 +160,9 @@ export async function clientRequest(socket, request) {
 
         case "claimGameVictory":
             return client_claimGameVictory(socket, request.data);
+
+        case "adminEditGame":
+            return client_adminEditGame(socket, request.data);
         //
         // ELSE
         //

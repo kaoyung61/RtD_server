@@ -220,7 +220,6 @@ async function advanceRoomPhaseInternal(roomInfo, expectedCurrentPhase = null) {
     const completedPlayer = roomInfo.playersState.find(player => Number(player.id) === completedPlayerID);
     const playingPlayerIDs = new Set((gameSettings.playingPlayerIDs ?? gameSettings.playerOrder).map(Number));
     const completedPlayerEliminated = Boolean(completedPlayer?.eliminated) || !playingPlayerIDs.has(completedPlayerID);
-    if (phaseName === "police") await resolvePolicePhase(roomInfo);
     if (roomInfo.gameState?.gameResult || roomInfo.gameState?.gloryWinner) return false;
     if (phaseName === "attack" && roomInfo.questState) {
         await expireRecaptureWindows(roomInfo, completedPlayerID);
@@ -298,6 +297,7 @@ async function advanceRoomPhaseInternal(roomInfo, expectedCurrentPhase = null) {
             roomInfo.activeTurn.playerID = Number(gameSettings.playerOrder[nextPlayerIndex]);
         }
     }
+    if (nextPhase === "police") await resolvePolicePhase(roomInfo);
     roomInfo.territoriesState.forEach(terr => {
         terr.activeBandits = terr.bandits;
     });
