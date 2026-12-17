@@ -26,7 +26,7 @@ import { client_requestAttack, client_battleRoll, client_battleDefenderDecision,
          client_chooseBattleRetreat, client_respondBattleRetreat, client_respondBattleBackshot, client_chooseBossRetreat, client_requestDoubleAttack,
          client_respondDoubleAttack, client_chooseDoubleAttackGlory } from "./gameLogic/serverBattle.js";
 import { client_startNewGame, client_setupPlacement } from "./gameLogic/serverGameSetup.js";
-import { client_claimQuest } from "./gameLogic/serverQuests.js";
+import { client_claimQuest, client_adminReplaceQuest } from "./gameLogic/serverQuests.js";
 import { client_claimGameVictory } from "./gameLogic/glory.js";
 import { client_adminEditGame } from "./gameLogic/serverAdmin.js";
 
@@ -35,7 +35,7 @@ import { client_adminEditGame } from "./gameLogic/serverAdmin.js";
 export async function clientRequest(socket, request) {
     const gameActionCommands = new Set([
         "requestNextPhase", "undoLastPhase", "choosePrisonRelease", "chooseWageLoss", "requestMove", "requestAttack", "battleRoll",
-        "battleDefenderDecision", "requestBattleRetreat", "respondBattleRetreat", "respondBattleBackshot", "chooseBattleRetreat", "chooseBossRetreat", "requestHire", "requestDoubleAttack", "respondDoubleAttack", "claimQuest"
+        "battleDefenderDecision", "requestBattleRetreat", "respondBattleRetreat", "respondBattleBackshot", "chooseBattleRetreat", "chooseBossRetreat", "requestHire", "requestDoubleAttack", "respondDoubleAttack", "claimQuest", "adminReplaceQuest"
     ]);
     const roomID = Number(request.data?.roomID);
     const room = Number.isFinite(roomID) ? roomsDB.get(roomID) : null;
@@ -157,6 +157,9 @@ export async function clientRequest(socket, request) {
 
         case "claimQuest":
             return client_claimQuest(socket, request.data);
+
+        case "adminReplaceQuest":
+            return client_adminReplaceQuest(socket, request.data);
 
         case "claimGameVictory":
             return client_claimGameVictory(socket, request.data);

@@ -77,12 +77,71 @@ export function sendPlayerQuestHand(playerID, roomID) {
     }
 }
 
+export function publicQuestCatalog(room) {
+    const definitions = questDefinitionsForRoom(room);
+    return definitions.map(quest => ({ id: quest.id, name: quest.name ?? quest.title ?? quest.text ?? `Квест ${quest.id}` }));
+}
+
+function questDefinitionsForRoom(room) {
+    const normalize = value => String(value).replace(/\.(png|jpg|jpeg|webp)$/i, "").replace(/_map$/i, "")
+        .replace(/(?:_2)?_small$/i, "").replace(/_2$/i, "");
+    const map = [...mapsDB.values()].find(item => item.name === room?.map || String(item.id) === String(room?.map))
+        ?? [...mapsDB.values()].find(item => normalize(item.name) === normalize(room?.map));
+    return map?.quests ?? [];
+}
+
 export async function resetQuestDeck(room) {
     const normalize = value => String(value).replace(/\.(png|jpg|jpeg|webp)$/i, "").replace(/_map$/i, "")
         .replace(/(?:_2)?_small$/i, "").replace(/_2$/i, "");
     const map = [...mapsDB.values()].find(item => item.name === room.map || String(item.id) === String(room.map))
         ?? [...mapsDB.values()].find(item => normalize(item.name) === normalize(room.map));
     room.questState = createQuestState(room, map);
+}
+
+export async function client_adminReplaceQuest(socket, request = {}) {
+    const adminID = num(getPlayerId(socket));
+    const roomID = num(request.roomID);
+    return withRoomStateLock(roomID, () => withQuestRoomLock(roomID, async () => {
+        const room = roomsDB.get(roomID);
+        if (!room) return sendToPlayer(adminID, { command: "adminQuestResult", ok: false, text: "Комната не найдена." });
+        if (num(room.adminPlayerID) !== adminID) return sendToPlayer(adminID, { command: "adminQuestResult", ok: false, text: "Менять квесты может только администратор комнаты." });
+        if (!room.questState) return sendToPlayer(adminID, { command: "adminQuestResult", ok: false, text: "В этой комнате нет колоды квестов." });
+        if (room.gameState?.setup && room.gameState.setup.stage !== "complete") return sendToPlayer(adminID, { command: "adminQuestResult", ok: false, text: "Дождитесь завершения начальной расстановки." });
+        if (room.gameState?.gameResult || room.gameState?.gloryWinner) return sendToPlayer(adminID, { command: "adminQuestResult", ok: false, text: "Нельзя менять квесты в завершённой игре." });
+        const targetID = num(request.targetPlayerID);
+        const target = room.playersState?.find(player => num(player.id) === targetID);
+        const questState = clone(room.questState);
+        const hand = questState.hands?.[String(targetID)];
+        const slot = Number(request.slot);
+        if (!target || !Array.isArray(hand) || !Number.isInteger(slot) || slot < 1 || slot > hand.length) {
+            return sendToPlayer(adminID, { command: "adminQuestResult", ok: false, text: "Игрок или слот квеста не найден." });
+        }
+        if (questState.drawPile?.length) {
+            let replacement;
+            if (request.questId == null) {
+                [replacement] = questState.drawPile.splice(0, 1);
+            } else {
+                const definition = questDefinitionsForRoom(room).find(item => String(item.id) === String(request.questId));
+                if (!definition) return sendToPlayer(adminID, { command: "adminQuestResult", ok: false, text: "Такого квеста нет в колоде этой карты." });
+                const replacementIndex = questState.drawPile.findIndex(card => String(card.questId) === String(request.questId));
+                if (replacementIndex >= 0) [replacement] = questState.drawPile.splice(replacementIndex, 1);
+                else {
+                    questState.drawPile.shift();
+                    replacement = { instanceId: randomUUID(), questId: definition.id, definition: clone(definition) };
+                }
+            }
+            const [removed] = hand.splice(slot - 1, 1, replacement);
+            questState.drawPile.push(removed);
+        } else {
+            return sendToPlayer(adminID, { command: "adminQuestResult", ok: false, text: "В колоде закончились карты для замены." });
+        }
+        questState.hands[String(targetID)] = hand;
+        const saved = await writeDatabaseObject("rooms", "id", roomID, { questState });
+        if (!saved || saved.databaseError) return sendToPlayer(adminID, { command: "adminQuestResult", ok: false, text: "Не удалось сохранить замену квеста." });
+        room.questState = questState;
+        sendPlayerQuestHand(targetID, roomID);
+        sendToPlayer(adminID, { command: "adminQuestResult", ok: true, targetPlayerID: targetID, slot, text: "Квест заменён." });
+    }));
 }
 
 export function recordQuestEvent(room, event) {
@@ -94,7 +153,7 @@ export function recordQuestEvent(room, event) {
     const item = { ...clone(event), eventId: randomUUID(), seq: (state.events.at(-1)?.seq ?? 0) + 1,
         turnSerial, deckId: state.deckId };
     state.events.push(item);
-    if (state.events.length > 500) state.events.splice(0, state.events.length - 500);
+    if (state.events.length > 50) state.events.splice(0, state.events.length - 50);
     return item;
 }
 
@@ -171,22 +230,19 @@ function stateFacts(room, playerID) {
 }
 
 function eventMatches(condition, event) {
-    const keys = Object.keys(condition ?? {});
-    const targetIndependentDoubleAttack = keys.length === 1 && Object.hasOwn(condition, "doubleAttack");
-    if (event.policeTarget && condition.targetOwner !== "police" && !targetIndependentDoubleAttack) return false;
-    if (event.freeTarget && !targetIndependentDoubleAttack) return false;
     for (const [key, expected] of Object.entries(condition)) {
-        if (key === "success") { if (Boolean(event.success) !== Boolean(expected)) return false; continue; }
-        if (expected === true) { if (!event[key]) return false; continue; }
+        if (key === "success" || typeof expected === "boolean") {
+            if (Boolean(event[key]) !== Boolean(expected)) return false;
+            continue;
+        }
         if (typeof expected === "string" && !/^\s*(<=|>=|<|>|=)?\s*-?\d+\s*$/.test(expected)) {
             if (event[key] !== expected) return false;
             continue;
         }
         const comparator = parseComparator(expected);
-        if (!comparator || !comparator(Number(event[key]) || 0)) return false;
+        const actual = Number(event[key]);
+        if (!comparator || !Number.isFinite(actual) || !comparator(actual)) return false;
     }
-    if (condition.success === true && (condition.territory !== undefined || condition.targetOwner !== undefined
-        || condition.monopoly !== undefined || condition.recapturedTerritory === true) && event.captureCredit !== true) return false;
     return true;
 }
 
@@ -198,11 +254,7 @@ function validateClaim(room, playerID, card, eventId) {
             return Boolean(event && Number(event.seq) > Number(card.issuedAfterSeq ?? 0) && eventMatches(condition, event));
         }
         const facts = stateFacts(room, playerID);
-        return Object.entries(condition).every(([key, expected]) => {
-            if (expected === true) return Boolean(facts[key]);
-            const compare = parseComparator(expected);
-            return compare ? compare(Number(facts[key]) || 0) : false;
-        });
+        return eventMatches(condition, facts);
     }
     const event = room.questState.events.find(item => item.eventId === eventId && num(item.playerID) === playerID && item.phase === phase);
     if (!event || Number(event.seq) <= Number(card.issuedAfterSeq ?? 0)) return false;

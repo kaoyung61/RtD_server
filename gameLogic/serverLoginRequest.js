@@ -629,6 +629,11 @@ export async function sendRoomState(playerID, RoomID) {
         gameState.setup.targets = setupTargetsForRoom(roomsDB.get(roomID), setupPlayerID);
     }
 
+    let questCatalog = [];
+    if (Number(readMemoryValue(roomsDB, "id", roomID, "adminPlayerID")) === Number(playerID)) {
+        const { publicQuestCatalog } = await import("./serverQuests.js");
+        questCatalog = publicQuestCatalog(roomsDB.get(roomID));
+    }
     let dataToSend = {
         roomID: roomID,
         roomName: roomName,
@@ -645,6 +650,7 @@ export async function sendRoomState(playerID, RoomID) {
         activeTurn: publicActiveTurn(activeTurn),
         activeBattle: publicBattleState(activeBattle)
     };
+    if (questCatalog.length) dataToSend.adminQuestCatalog = questCatalog;
     sendToPlayer(playerID, { command: "roomState", data: dataToSend })
     const { sendPlayerQuestHand } = await import("./serverQuests.js");
     sendPlayerQuestHand(playerID, roomID);

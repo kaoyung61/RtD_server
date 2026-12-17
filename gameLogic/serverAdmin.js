@@ -17,6 +17,10 @@ function validPosition(value, territories, allowNull = true) {
     return territories.some(item => n(item.id) === position) ? position : undefined;
 }
 
+function ownsPosition(position, territories, ownerID) {
+    return territories.some(item => n(item.id) === position && n(item.owner) === n(ownerID));
+}
+
 function syncManualPrisonEntry(player, kind, generalID, jailed, capturedTerritoryID = null) {
     const before = JSON.stringify(player.prisoners ?? []);
     player.prisoners ??= [];
@@ -102,6 +106,7 @@ export async function client_adminEditGame(socket, request = {}) {
             const jailed = state === "prison";
             const position = jailed ? null : validPosition(state, room.territoriesState, false);
             if (position === undefined) return sendError(playerID, "Босс должен находиться на территории или в тюрьме.");
+            if (!jailed && !ownsPosition(position, room.territoriesState, player.id)) return sendError(playerID, "Выберите территорию владельца босса.");
             const oldPosition = player.boss?.pos ?? null;
             player.boss ??= { pos: null, active: true };
             player.boss.pos = position;
@@ -114,8 +119,15 @@ export async function client_adminEditGame(socket, request = {}) {
         if (Object.hasOwn(fields, "generalStates")) {
             if (!player || !Array.isArray(fields.generalStates)) return sendError(playerID, "Укажите положение генералов в корректном формате.");
             player.generals ??= [];
+            const removedIndexes = new Set();
+            const originalCount = player.generals.length;
             for (const state of fields.generalStates) {
                 const index = Number(state?.index);
+                if (state?.status === "remove") {
+                    if (!Number.isInteger(index) || index < 0 || index >= originalCount) return sendError(playerID, "Удаляемый генерал не найден.");
+                    removedIndexes.add(index);
+                    continue;
+                }
                 let general = Number.isInteger(index) ? player.generals[index] : null;
                 const isNew = !general && state?.isNew === true && index === player.generals.length;
                 if (!general && !isNew) return sendError(playerID, "Один из выбранных генералов не найден.");
@@ -125,6 +137,7 @@ export async function client_adminEditGame(socket, request = {}) {
                 const oldPosition = general?.pos ?? null;
                 const position = jailed ? null : validPosition(state.territoryID, room.territoriesState, false);
                 if (position === undefined) return sendError(playerID, "Выберите территорию или задайте положение генерала.");
+                if (!jailed && !ownsPosition(position, room.territoriesState, player.id)) return sendError(playerID, "Выберите территорию владельца генерала.");
                 if (isNew) {
                     general = { id: `${player.id}:general:${Date.now()}:${index}`, pos: null, active: false };
                     player.generals.push(general);
@@ -135,6 +148,13 @@ export async function client_adminEditGame(socket, request = {}) {
                 if (jailed) general.inPrison = true;
                 else delete general.inPrison;
                 if (syncManualPrisonEntry(player, "general", general.id, jailed, oldPosition)) playerChanges.prisoners = structuredClone(player.prisoners);
+            }
+            for (const index of [...removedIndexes].sort((a, b) => b - a)) {
+                const general = player.generals[index];
+                if (general.id != null && syncManualPrisonEntry(player, "general", general.id, false)) {
+                    playerChanges.prisoners = structuredClone(player.prisoners);
+                }
+                player.generals.splice(index, 1);
             }
             if (fields.generalStates.length) playerChanges.generals = structuredClone(player.generals);
         }

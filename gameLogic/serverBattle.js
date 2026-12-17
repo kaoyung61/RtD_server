@@ -602,7 +602,9 @@ export async function client_requestDoubleAttack(socket, request) {
     roomInfo.activeTurn ??= {};
     roomInfo.activeTurn.pendingDoubleAttack = pending;
     if (roomInfo.questState) {
-        await sendQuestEvidence(roomInfo, { phase: "attack", playerID, doubleAttack: "propose", success: false });
+        const targetIsPlayer = roomInfo.playersState.some(player => Number(player.id) === Number(target.owner));
+        await sendQuestEvidence(roomInfo, { phase: "attack", playerID, doubleAttack: "propose", success: false,
+            player: targetIsPlayer, policeTarget: Number(target.owner) < 0, freeTarget: Number(target.owner) === 0 });
     }
     await updateMemoryValue(roomsDB, roomInfo.id, "activeTurn", roomInfo.activeTurn);
     sendDouble(helperID, { event: "offer", roomID: roomInfo.id, negotiationID: pending.id, organizerID: playerID,
@@ -617,7 +619,10 @@ export async function client_respondDoubleAttack(socket, request) {
     if (!pending || pending.id !== request.negotiationID || Number(pending.recipientID) !== playerID) return sendError(playerID, "doubleAttackNotYourOffer", "Это предложение уже закрыто или адресовано другому игроку.");
     if (request.action === "decline") {
         if (roomInfo.questState) {
-            await sendQuestEvidence(roomInfo, { phase: "attack", playerID, doubleAttack: "decline", success: false });
+            const target = getTerritory(roomInfo, pending.targetID);
+            const targetIsPlayer = roomInfo.playersState.some(player => Number(player.id) === Number(target?.owner));
+            await sendQuestEvidence(roomInfo, { phase: "attack", playerID, doubleAttack: "decline", success: false,
+                player: targetIsPlayer, policeTarget: Number(target?.owner) < 0, freeTarget: Number(target?.owner) === 0 });
         }
         roomInfo.activeTurn.pendingDoubleAttack = null;
         await updateMemoryValue(roomsDB, roomInfo.id, "activeTurn", roomInfo.activeTurn);
@@ -705,7 +710,10 @@ export async function client_requestBattleRetreat(socket, request) {
         return sendError(playerId, "battleRetreatPending", "Другой игрок уже запросил отступление.");
     }
     battle.pendingRetreatRequest = { playerID: playerId, side, participantID: participant ? playerId : null };
-    if (battle.status === "await_rolls" && !(battle.rollReadyPlayers ?? []).length) {
+    // A roll is only committed once every required player is ready. While one
+    // player is waiting in await_rolls, another may still request retreat and
+    // receive the confirmation immediately, even after pressing the roll button.
+    if (battle.status === "await_rolls") {
         battle.status = "await_retreat_confirmation";
         battle.retreatingSide = side;
     }
@@ -1137,7 +1145,7 @@ async function finishBattle(roomInfo, battle, resolution) {
         pendingBossRetreat.length ? "bossRetreatChoices" : "battleComplete", territoriesState, playersState);
     logBattleResult(roomInfo, battle, completedBattle, saved);
     if (saved && roomInfo.questState) {
-        await recordBattleQuestEvidence(roomInfo, battle, completedBattle, [Number(battle.attackerID)]);
+        await recordBattleQuestEvidence(roomInfo, battle, completedBattle);
     }
     if (saved && stage === "complete" && !roomInfo.gameState.gloryWinner) await advanceRoomPhase(roomInfo, "attack");
     if (saved && pendingBossRetreat.length) {
@@ -1266,61 +1274,82 @@ async function finishDoubleBattle(roomInfo, battle, resolution) {
         if (defendersStart < attackersStart) { const award = awardGlory(gloryRoom, defenderPlayer.id, 1, "defendedInMinority"); if (award) gloryAwards.push(award); }
     }
     const completed = { ...battle, rounds: battle.rounds.slice(0, checkpoint), status: pendingBossRetreat.length ? "await_boss_retreat" : "complete",
-        winner: draw ? "draw" : attackerWon ? "attacker" : "defender", appliedAfterRound: checkpoint, pendingBossRetreat, gloryAwards, finalAttacker: roundState, finalDefender: defender };
+        winner: draw ? "draw" : attackerWon ? "attacker" : "defender", appliedAfterRound: checkpoint,
+        retreatingSide: resolution.retreatSide ?? null, pendingBossRetreat, gloryAwards, finalAttacker: roundState, finalDefender: defender };
     await saveActiveBattle(roomInfo, completed.status === "complete" ? null : completed);
     const saved = await persistAndBroadcast(roomInfo, completed, pendingBossRetreat.length ? "bossRetreatChoices" : "battleComplete", territoriesState, playersState);
     logBattleResult(roomInfo, battle, completed, saved);
     if (saved && roomInfo.questState) {
-        const players = initial.map(item => Number(item.playerID));
-        await recordBattleQuestEvidence(roomInfo, battle, completed, players, initial);
+        await recordBattleQuestEvidence(roomInfo, battle, completed);
     }
     if (saved && completed.status === "complete" && !roomInfo.gameState.gloryWinner) await advanceRoomPhase(roomInfo, "attack");
 }
 
-async function recordBattleQuestEvidence(roomInfo, battle, completed, playerIDs, participantStarts = null) {
+async function recordBattleQuestEvidence(roomInfo, battle, completed) {
     const target = roomInfo.territoriesState.find(item => Number(item.id) === Number(battle.toTerrID));
     const originalOwnerID = Number(battle.targetOwnerBefore);
     const policeTarget = originalOwnerID < 0;
     const targetWasPlayer = (roomInfo.playersState ?? []).some(player => Number(player.id) === originalOwnerID);
     const freeTarget = !policeTarget && !targetWasPlayer;
-    // Free territory battles have no quest evidence except target-independent double-attack actions.
-    if (freeTarget) {
-        if (battle.isDoubleAttack) {
-            for (const playerID of playerIDs) {
-                if (Number(playerID) === Number(battle.attackerID)) continue;
-                await sendQuestEvidence(roomInfo, { phase: "attack", playerID: Number(playerID),
-                    doubleAttack: "accept", freeTarget: true });
-            }
-        }
-        return;
+    const attackerParticipants = battle.isDoubleAttack
+        ? (battle.initialAttacker?.participants ?? [])
+        : [{ playerID: Number(battle.attackerID), bandits: Number(battle.initialAttacker?.bandits) || 0,
+            generals: battle.initialAttacker?.generals ?? [], boss: battle.initialAttacker?.boss }];
+    const defenderPlayerID = Number(battle.defenderID);
+    const playerIDs = [...attackerParticipants.map(item => Number(item.playerID)),
+        ...(defenderPlayerID > 0 ? [defenderPlayerID] : [])];
+    const allDefenderBanditsLost = (completed.rounds ?? []).reduce((sum, round) => sum + (Number(round.defenderLosses?.bandits) || 0), 0);
+    const allAttackerBanditsLost = (completed.rounds ?? []).reduce((sum, round) => sum + (Number(round.attackerLosses?.bandits) || 0), 0);
+    const attackerKillsByPlayer = new Map(attackerParticipants.map(item => [Number(item.playerID), 0]));
+    for (const round of completed.rounds ?? []) {
+        const rollerID = battle.isDoubleAttack ? Number(round.attackerRollerID) : Number(battle.attackerID);
+        if (attackerKillsByPlayer.has(rollerID)) attackerKillsByPlayer.set(rollerID,
+            attackerKillsByPlayer.get(rollerID) + (Number(round.defenderLosses?.bandits) || 0));
     }
-    const defenderStart = Number(battle.initialDefender?.bandits) || 0;
-    const enemyBanditsLost = (completed.rounds ?? []).reduce((sum, round) => sum + (Number(round.defenderLosses?.bandits) || 0), 0);
-    const winning = completed.winner === "attacker";
+    const attackerWon = completed.winner === "attacker";
+    const defenderWon = completed.winner === "defender";
     const oldOwner = originalOwnerID;
     const region = roomInfo.territoriesState.filter(item => Number(item.region) === Number(target?.region));
     const oldOwnerHadMonopoly = oldOwner > 0 && region.length > 0 && region.every(item =>
         (Number(item.id) === Number(battle.toTerrID) ? oldOwner : Number(item.owner)) === oldOwner);
-    const ownerAfterCaptureHasMonopoly = winning && region.every(item => Number(item.id) === Number(target?.id) || Number(item.owner) === Number(battle.attackerID));
-    const attackerRecaptured = Boolean(winning && roomInfo.questState.recaptureWindows?.some(item =>
+    const ownerAfterCaptureHasMonopoly = attackerWon && region.every(item => Number(item.id) === Number(target?.id) || Number(item.owner) === Number(battle.attackerID));
+    const attackerRecaptured = Boolean(attackerWon && roomInfo.questState.recaptureWindows?.some(item =>
         Number(item.playerID) === Number(battle.attackerID) && Number(item.territoryID) === Number(battle.toTerrID)));
-    if (winning) await noteTerritoryCapture(roomInfo, battle.toTerrID, oldOwner, battle.attackerID, attackerRecaptured);
+    if (attackerWon) await noteTerritoryCapture(roomInfo, battle.toTerrID, oldOwner, battle.attackerID, attackerRecaptured);
+    const source = roomInfo.territoriesState.find(item => Number(item.id) === Number(battle.fromTerrID));
+    const abandonedTerritory = Boolean(battle.abandonTerritory && source && Number(source.owner) !== Number(battle.attackerID));
     for (const playerID of playerIDs) {
-        const start = participantStarts?.find(item => Number(item.playerID) === Number(playerID));
-        const playerBandits = Number(start?.bandits ?? battle.initialAttacker?.bandits) || 0;
+        const participant = attackerParticipants.find(item => Number(item.playerID) === Number(playerID));
+        const isAttacker = Boolean(participant);
+        const playerBandits = isAttacker ? Number(participant.bandits) || 0 : Number(battle.initialDefender?.bandits) || 0;
         const playerBanditsLost = (completed.rounds ?? []).reduce((sum, round) => {
+            if (!isAttacker) return sum + (Number(round.defenderLosses?.bandits) || 0);
             const individual = round.attackerLosses?.byPlayer?.find(item => Number(item.playerID) === Number(playerID));
-            return sum + (Number(individual?.bandits) || (!battle.isDoubleAttack && Number(playerID) === Number(battle.attackerID) ? Number(round.attackerLosses?.bandits) || 0 : 0));
+            return sum + (Number(individual?.bandits) || (!battle.isDoubleAttack && Number(playerID) === Number(battle.attackerID)
+                ? Number(round.attackerLosses?.bandits) || 0 : 0));
         }, 0);
-        const recaptured = attackerRecaptured && Number(playerID) === Number(battle.attackerID);
-        const captureCredit = winning && Number(playerID) === Number(battle.attackerID);
-        const facts = { phase: "attack", playerID, success: winning, ...(policeTarget ? { policeTarget: true } : {}),
+        const retreated = isAttacker
+            ? (completed.retreatingSide === "attacker" || Boolean(completed.retreatedParticipants?.map(Number).includes(Number(playerID)))
+                || Boolean(completed.finalAttacker?.participants?.find(item => Number(item.playerID) === Number(playerID))?.retreated))
+            : completed.retreatingSide === "defender";
+        const success = isAttacker ? attackerWon : defenderWon;
+        const captureCredit = isAttacker && attackerWon;
+        const recaptured = captureCredit && attackerRecaptured;
+        const targetOwner = policeTarget ? "police" : freeTarget ? "other"
+            : Number(playerID) === oldOwner ? "self" : "opponent";
+        const facts = { phase: "attack", playerID, side: isAttacker ? "attacker" : "defender", success,
+            player: targetWasPlayer, ...(policeTarget ? { policeTarget: true } : {}),
+            ...(freeTarget ? { freeTarget: true } : {}),
             captureCredit,
-            territory: Number(battle.toTerrID) % 10, targetOwner: policeTarget ? "police"
-                : targetWasPlayer && oldOwner !== Number(playerID) ? "opponent" : "other",
-            enemyBandits: defenderStart, enemyBanditsLost, playerBandits, playerBanditsLost,
+            territory: Number(battle.toTerrID) % 10, targetOwner,
+            enemyBandits: isAttacker ? Number(battle.initialDefender?.bandits) || 0
+                : attackerParticipants.reduce((sum, item) => sum + (Number(item.bandits) || 0), 0),
+            enemyBanditsLost: isAttacker ? Number(attackerKillsByPlayer.get(Number(playerID))) || 0 : allAttackerBanditsLost,
+            playerBandits, playerBanditsLost,
             monopoly: !captureCredit ? "none" : oldOwnerHadMonopoly ? "breakOpponent" : ownerAfterCaptureHasMonopoly ? "gain" : "none",
-            recapturedTerritory: recaptured, ...(battle.isDoubleAttack && Number(playerID) !== Number(battle.attackerID) ? { doubleAttack: "accept" } : {}) };
+            recapturedTerritory: recaptured, retreated, leftTerritory: retreated || abandonedTerritory,
+            abandonedTerritory: isAttacker && abandonedTerritory,
+            ...(battle.isDoubleAttack && isAttacker && Number(playerID) !== Number(battle.attackerID) ? { doubleAttack: "accept" } : {}) };
         await sendQuestEvidence(roomInfo, facts);
     }
 }
