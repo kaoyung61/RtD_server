@@ -396,6 +396,7 @@ async function startNewGame(socket, requestData = {}) {
         source.boss = { pos: null, active: true };
         source.generals = [];
         source.prisoners = [];
+        delete source.prisonSlot;
         // Создаём стартовый баланс. Деньги и бандитов берём из настроек, изменение денег за следующий ход пока нулевое.
         source.balance = { playerMoney: startingMoney, playerMoneyNextMove: 0, playerBandits: initialBandits,
             playerGenerals: 0, playerMonopoly: 0, playerTerritories: 1 };

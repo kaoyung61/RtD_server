@@ -15,6 +15,7 @@ import {mapForRoom} from "./serverGameSetupUtils.js";
 // При смене фаз проверяем заключённых, действия полиции и выполнение заданий. По журналу потом можно
 // восстановить ход партии.
 import { resolvePolicePhase, releaseDuePrisoners } from "./serverPolice.js";
+import { syncPrisonSlots } from "./serverPrisonSlots.js";
 import { sendQuestEvidence, sendStateQuestEvidence, expireRecaptureWindows } from "./serverQuests.js";
 import { logRoom, roomActorName } from "../roomLogger.js";
 
@@ -401,6 +402,7 @@ async function advanceRoomPhaseInternal(roomInfo, expectedCurrentPhase = null) {
     if (nextPhase === "attack") {
         roomInfo.activeTurn.attackOccurred = false;
         roomInfo.activeTurn.policeEscalationAttackCount = 0;
+        roomInfo.activeTurn.policeEscalationTargets = [];
         roomInfo.activeTurn.policeAttackOccurred = false;
     }
     // Старые покупки не должны отнимать лимит нового найма.
@@ -630,6 +632,7 @@ async function undoLastPhaseLocked(playerID, roomID) {
     };
     if (Object.hasOwn(snapshot, "questState")) restored.questState = structuredClone(snapshot.questState);
     Object.assign(roomInfo, restored);
+    syncPrisonSlots(roomInfo.playersState);
     roomInfo.activeTurn.phaseStartSnapshot = makePhaseSnapshot(roomInfo, snapshot.phase, snapshot.playerID);
 
     // После отмены экрану нужны восстановленные игрок и фаза, чтобы включить правильные кнопки.
@@ -739,14 +742,16 @@ export async function client_choosePrisonRelease(socket, requestData) {
         else batch.generalIds = (batch.generalIds ?? []).filter(id => String(id) !== String(choice.generalId));
         if (!batch.boss && !batch.bandits && !batch.generalIds?.length) player.prisoners = player.prisoners.filter(item => item !== batch);
     }
+    const slotChanges = syncPrisonSlots(roomInfo.playersState);
+    const updatedPlayers = new Map(slotChanges.map(owner => [owner.id, { id: owner.id, prisonSlot: owner.prisonSlot }]));
+    updatedPlayers.set(player.id, { ...updatedPlayers.get(player.id), id: player.id, boss: player.boss,
+        generals: player.generals, prisoners: player.prisoners });
     sendALL_roomUPD("prisonRelease", { roomID: roomInfo.id,
         prisonEvents: [{ action: "released", playerID, playerName: player.name,
             bandits: choice.kind === "boss" ? Number(choice.releasedBandits) || 0 : 0,
             generals: choice.kind === "boss" ? Number(choice.releasedGenerals) || 0 : 1,
             boss: choice.kind === "boss" }],
-        players: [choice.kind === "boss"
-            ? { id: player.id, boss: player.boss, prisoners: player.prisoners }
-            : { id: player.id, generals: player.generals, prisoners: player.prisoners }],
+        players: [...updatedPlayers.values()],
         // При выходе босса нужно дополнительно обновить сведения о территории.
         territories: choice.kind === "boss"
             ? [{ id: territory.id, bandits: territory.bandits, activeBandits: territory.activeBandits }]

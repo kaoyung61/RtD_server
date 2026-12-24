@@ -6,6 +6,7 @@ import { getPlayerId, sendToPlayer } from "../serverNetwork.js";
 import { roomsDB, withRoomStateLock } from "../serverMemory.js";
 import { writeDatabaseObject } from "../serverDatabase.js";
 import { sendALL_roomUPD } from "./serverLoginRequest.js";
+import { syncPrisonSlots } from "./serverPrisonSlots.js";
 
 // При разборе поля редактора возвращает его числовое значение.
 const n = value => Number(value);
@@ -273,6 +274,11 @@ export async function client_adminEditGame(socket, request = {}) {
         }
 
         // Перед объявлением правки сохраняем связанные части партии вместе.
+        const slotChanges = syncPrisonSlots(room.playersState);
+        const playerPatches = new Map(slotChanges.map(owner => [owner.id, { id: owner.id,
+            changes: { prisonSlot: owner.prisonSlot }, unset: [] }]));
+        if (player) playerPatches.set(player.id, { id: player.id,
+            changes: { ...playerPatches.get(player.id)?.changes, ...playerChanges }, unset: [] });
         const saved = await writeDatabaseObject("rooms", "id", roomID, {
             gameState: room.gameState, gameSettings: room.gameSettings,
             playersState: room.playersState, territoriesState: room.territoriesState,
@@ -288,7 +294,7 @@ export async function client_adminEditGame(socket, request = {}) {
             // карты.
             roomDelta: {
                 gameState: { changes: stateChanges, unset: [] },
-                players: player ? [{ id: player.id, changes: playerChanges, unset: [] }] : [],
+                players: [...playerPatches.values()],
                 territories: territory ? [{ id: territory.id, changes: territoryChanges, unset: [] }]
                     : []
             },

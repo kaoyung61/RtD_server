@@ -13,6 +13,7 @@ import { advanceRoomPhase } from "./serverGameLogic.js";
 import { awardGlory } from "./glory.js";
 import { sendQuestEvidence, noteTerritoryCapture } from "./serverQuests.js";
 import { logRoom, roomActorName } from "../roomLogger.js";
+import { syncPrisonSlots } from "./serverPrisonSlots.js";
 
 // При сравнении номеров возвращает число, чтобы запись цифрами и число совпадали.
 const numericId = value => Number(value);
@@ -22,7 +23,7 @@ const roundsInProgress = new Set();
 const sentRoundResults = new Set();
 
 // При атаке увеличивает счётчик нападений, влияющих на напряжение полиции. Значение не возвращает.
-function incrementPoliceEscalationAttackCount(activeTurn) {
+function incrementPoliceEscalationAttackCount(activeTurn, territoryID) {
     // У старых ходов есть только отметка о нападении. Считаем её одной атакой, если точное количество ещё не
     // записывали.
     const storedCount = Number(activeTurn.policeEscalationAttackCount);
@@ -31,6 +32,7 @@ function incrementPoliceEscalationAttackCount(activeTurn) {
         : Number(Boolean(activeTurn.attackOccurred));
     // Каждое новое нападение за этот ход может повысить напряжение полиции.
     activeTurn.policeEscalationAttackCount = previousCount + 1;
+    (activeTurn.policeEscalationTargets ??= []).push(Number(territoryID));
 }
 
 // После мирного отступления исключает нападение из расчёта напряжения полиции. Значение не возвращает.
@@ -44,6 +46,7 @@ function suppressPeacefulRetreatPoliceEscalation(roomInfo) {
         : Number(Boolean(activeTurn.attackOccurred));
     // Мирный исход снимает только эту атаку. Остальные нападения того же хода по-прежнему учитываются.
     activeTurn.policeEscalationAttackCount = Math.max(0, previousCount - 1);
+    activeTurn.policeEscalationTargets?.pop();
 }
 
 // Для сообщения о бое возвращает сведения о комнате, которые увидят игроки.
@@ -285,6 +288,7 @@ function saveRoomState(roomInfo, territoriesState, playersState) {
     // До рассылки результата сохраняем изменения карты и состава игроков. От результата сохранения зависит, можно
     // ли засчитать бой для заданий.
     roomInfo.territoriesState = territoriesState;
+    syncPrisonSlots(playersState);
     roomInfo.playersState = playersState;
 }
 
@@ -679,7 +683,7 @@ export async function client_requestAttack(socket, request) {
 
     // Одно нападение учитываем один раз независимо от количества раундов.
     roomInfo.activeTurn ??= {};
-    incrementPoliceEscalationAttackCount(roomInfo.activeTurn);
+    incrementPoliceEscalationAttackCount(roomInfo.activeTurn, target.id);
     roomInfo.activeTurn.attackOccurred = true;
     // Штурм полиции отмечаем отдельно, он влияет на последующий бросок напряжения.
     if (numericId(target.owner) === -1 || numericId(target.owner) === -2) {
@@ -765,7 +769,7 @@ async function startDoubleAttack(roomInfo, pending) {
         // Добавляем данные союзника, его владение и отряд, общую цель и карту для проверки пути.
         pending.helperID, helperSource, pending.offer, target, map);
     if (!battle) return sendDouble(pending.organizerID, { event: "error", text: "Не удалось сформировать общую атакующую армию." });
-    incrementPoliceEscalationAttackCount(roomInfo.activeTurn);
+    incrementPoliceEscalationAttackCount(roomInfo.activeTurn, target.id);
     // У двух союзников одно нападение на общую цель. Штурм полиции учитываем отдельно.
     roomInfo.activeTurn.attackOccurred = true;
     if (numericId(target.owner) === -1 || numericId(target.owner) === -2) {

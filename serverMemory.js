@@ -12,6 +12,7 @@ import { attackerDamage } from "./gameLogic/battleEngine.js";
 import { writeDatabaseObject, writeDatabaseValue, readDatabaseTable } from "./serverDatabase.js";
 // Единая цель по славе нужна для старых комнат без этой настройки.
 import { DEFAULT_GLORY_TO_WIN } from "./gameLogic/gameConstants.js";
+import { syncPrisonSlots } from "./gameLogic/serverPrisonSlots.js";
 
 // По игроку находим канал для личного ответа, а по каналу определяем автора действия.
 export const playerSockets = new Map(); // playerId -> socket
@@ -205,6 +206,7 @@ export async function loadServerMemory() {
             }
         }
         // Исправленные при загрузке данные сохраняем, чтобы следующий запуск не потребовал той же обработки.
+        if (syncPrisonSlots(room.playersState ?? []).length) roomWasUpdated = true;
         if (roomWasUpdated) {
             const { gameSettings, playersState } = room;
             const persisted = await writeDatabaseObject("rooms", "id", room.id, { gameSettings, playersState });

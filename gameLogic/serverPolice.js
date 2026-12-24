@@ -6,6 +6,8 @@ import { mapsDB, roomsDB } from "../serverMemory.js";
 import { sendALL_roomUPD } from "./serverLoginRequest.js";
 import { checkPoliceDefeatAfterAddition, policeFacilityCount } from "./glory.js";
 import { logRoom } from "../roomLogger.js";
+import { syncPrisonSlots } from "./serverPrisonSlots.js";
+import { selectPoliceRaidTarget } from "./serverPoliceRaid.js";
 
 // Перед поиском игрока или территории возвращает номер в виде числа.
 const id = value => Number(value);
@@ -184,6 +186,7 @@ export function releaseDuePrisoners(roomInfo, playerID) {
         // решения игрока.
         owner.prisoners = remaining;
     }
+    syncPrisonSlots(roomInfo.playersState);
     return { choices: pending, events: releaseEvents };
 }
 
@@ -241,6 +244,8 @@ export async function resolvePolicePhase(roomInfo) {
     delete roomInfo.gameState.policePhaseRound;
     // Обнуляем следы уже учтённых нападений. Иначе следующему игроку пришлось бы отвечать за предыдущего.
     roomInfo.activeTurn ??= {};
+    const attackTerritoryID = roomInfo.activeTurn.policeEscalationTargets?.at(-1);
+    roomInfo.activeTurn.policeEscalationTargets = [];
     roomInfo.activeTurn.attackOccurred = false;
     roomInfo.activeTurn.policeEscalationAttackCount = 0;
     roomInfo.activeTurn.policeAttackOccurred = false;
@@ -266,27 +271,19 @@ export async function resolvePolicePhase(roomInfo) {
     if (raidTriggered) {
         // groups — группы территорий для жеребьёвки.
         const groups = territoryGroups(mapForRoom(roomInfo));
-        // districtRoll — номер случайного района от единицы до числа районов. Ноль означает, что выбирать не из чего.
-        const districtRoll = groups.length ? Math.floor(Math.random() * groups.length) + 1 : 0;
-        // Бросок начинается с единицы, а список с нуля. Из номера района вычитаем один.
-        const selectedRegion = groups[districtRoll - 1];
-        // territoryRoll — случайный номер внутри уже выбранного района. Ноль оставляем для пустого списка.
-        const territoryRoll = selectedRegion?.length ? Math.floor(Math.random() * selectedRegion.length) + 1 : 0;
-        // Связываем аресты с этим броском. Если на карте нет подходящей группы, сообщаем об этом без смены владельца.
+        const selection = selectPoliceRaidTarget(groups, attackTerritoryID);
         const raidID = tension.id;
-        if (!groups.length || !territoryRoll) {
-            report.push({ raidID, districtRoll, territoryRoll, error: "invalidMap" });
-            // Записываем в журнал неудачный выбор места рейда из-за данных карты.
-            raidLog = { status: "failed", raidID, districtRoll, territoryRoll, reason: "invalidMap" };
+        if (selection.cancelled || selection.error) {
+            report.push({ raidID, ...selection });
+            raidLog = { status: selection.cancelled ? "cancelled" : "failed", raidID, ...selection };
         } else {
-            // Из номера второго броска вычитаем один и получаем позицию территории в списке района.
-            const territoryID = selectedRegion[territoryRoll - 1];
+            const { territoryID } = selection;
             // Сверяем результат выбора с реальной партией. Участка со схемы может не оказаться в текущем состоянии.
             const raidedTerritory = territories.find(t => id(t.id) === territoryID);
             if (!raidedTerritory) {
-                report.push({ raidID, districtRoll, territoryRoll, territoryID, error: "territoryMissingFromRoom" });
+                report.push({ raidID, ...selection, error: "territoryMissingFromRoom" });
                 // В журнале сохраняем выпавшие номера и причину, по которой не нашли выбранную территорию комнаты.
-                raidLog = { status: "failed", raidID, districtRoll, territoryRoll, territoryID,
+                raidLog = { status: "failed", raidID, ...selection,
                     reason: "territoryMissingFromRoom" };
             } else {
             // Для отчёта нужны прежний хозяин, район и отдельные числа задержанных по каждому виду фигур.
@@ -370,11 +367,11 @@ export async function resolvePolicePhase(roomInfo) {
                 raidedTerritory.activeBandits = policeBandits;
             }
             // В отчёте сохраняем связь между бросками, выбранной землёй и арестованными фигурами.
-            report.push({ raidID, districtRoll, territoryRoll, territoryID, region: regionId,
+            report.push({ raidID, ...selection, region: regionId,
                 level: raidThreshold, seizedBandits, seizedGenerals, seizedBosses, affectedPlayers: affectedPlayers.size,
                 prisonEvents });
             // Для журнала сохраняем исход рейда, выбранное место и сведения о смене владельца и задержанных.
-            raidLog = { status: "executed", raidID, districtRoll, territoryRoll, territoryID, region: regionId,
+            raidLog = { status: "executed", raidID, ...selection, region: regionId,
                 ownerBefore, ownerAfter: Number(raidedTerritory.owner), seizedBandits, seizedGenerals,
                 seizedBosses, affectedPlayers: [...affectedPlayers],
                 prisonEvents: prisonEvents.map(({ playerID, bandits, generals, boss }) => ({ playerID, bandits, generals, boss })) };
@@ -395,10 +392,11 @@ export async function resolvePolicePhase(roomInfo) {
         raidThreshold, raidTriggered, raid: raidLog, saved
     });
     // Вместе с итогом броска отправляем изменения карты и игроков, чтобы отчёт соответствовал новым гарнизонам.
+    syncPrisonSlots(roomInfo.playersState);
     await sendALL_roomUPD("police", {
         roomID: roomInfo.id, policeLevel: roomInfo.gameState.policeLevel,
         policeTension: tension,
-        raidReport: report.find(event => event.territoryID !== undefined || event.error) ?? null,
+        raidReport: report[0] ?? null,
         territories: territories.map(item => changedRecord(previousTerritories.get(id(item.id)), item)).filter(Boolean),
         players: roomInfo.playersState.map(item => changedRecord(previousPlayers.get(id(item.id)), item)).filter(Boolean),
         gameResult: roomInfo.gameState.gameResult ?? null,
